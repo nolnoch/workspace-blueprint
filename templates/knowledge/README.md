@@ -43,15 +43,4 @@ The lanes' durable knowledge in OKF v0.2 Markdown: one record per file, front ma
 
 ## Hook wiring
 
-Link `bin/knowledge` onto PATH (e.g. `ln -s "$PWD/bin/knowledge" ~/.local/bin/knowledge`; the CLI resolves the link to find this bundle), then add these to the workspace's `.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "Stop": [{"hooks": [{"type": "command", "command": "knowledge check --hook stop"}]}],
-    "PreToolUse": [{"matcher": "mcp__grayboard__dm_send", "hooks": [{"type": "command", "command": "knowledge check --hook pretooluse"}]}],
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "knowledge check --hook prompt"}]}],
-    "SessionStart": [{"hooks": [{"type": "command", "command": "knowledge check --hook session-start"}]}]
-  }
-}
-```
+The hooks are already wired in the templates; nothing goes on PATH. `templates/claude-home/settings.json` (user level, every session) runs `<workspace root>/bin/knowledge check --hook prompt` on UserPromptSubmit, `--hook pretooluse` on `mcp__grayboard__dm_send` and `knowledge extract --quiet` on SessionEnd; `templates/.claude/settings.json` (the PM at the workspace root only) runs `--hook session-start`. `--hook stop` exists but isn't wired by default: add it to the user-level Stop list only after a log-mode readout (see `hook_mode` in config.json).

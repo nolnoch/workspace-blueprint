@@ -1,6 +1,6 @@
 <!-- User-level CLAUDE.md: the human's personal preferences, loaded in every project. Symlinked from
      ~/.claude/CLAUDE.md (or $CLAUDE_CONFIG_DIR/CLAUDE.md). Keep it to how THIS human wants to be worked with;
-     project rules go in the workspace CLAUDE.md and knowledge/. Replace every __PLACEHOLDER__. -->
+     project rules go in the workspace CLAUDE.md and knowledge/. Replace every placeholder (double-underscore NAME, e.g. the one after "About"). -->
 
 - **About __HUMAN__:** __BACKGROUND__ (what they know deeply, what they are newer to). Map unfamiliar ideas to the analogues they know.
 - **Candor:** flag ambiguous instructions, conflicts with earlier guidance, approaches you think are wrong (even ones you go along with) and disagreements with peer sessions. Give specific observations, not diplomatic summaries.

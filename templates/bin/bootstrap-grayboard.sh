@@ -24,7 +24,8 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 base="https://github.com/$REPO/releases/download/$VERSION"
 curl -fsSL -o "$tmp/$asset" "$base/$asset"
 curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
-( cd "$tmp" && grep " $asset\$" SHA256SUMS | sha256sum -c - ) || { echo "checksum mismatch for $asset $VERSION" >&2; exit 1; }
+if command -v sha256sum >/dev/null; then sumcheck=(sha256sum -c -); else sumcheck=(shasum -a 256 -c -); fi
+( cd "$tmp" && grep " $asset\$" SHA256SUMS | "${sumcheck[@]}" ) || { echo "checksum mismatch for $asset $VERSION" >&2; exit 1; }
 
 mkdir -p "$DEST"
 install -m 0755 "$tmp/$asset" "$DEST/grayboard"

@@ -18,7 +18,7 @@
 #   from --base), or detached at --base with --detach. The lane dir sits OUTSIDE every repo checkout, so walking
 #   up from it reaches the workspace CLAUDE.md and nothing else. Each run fast-forwards the repo's main checkout
 #   (the read-only anchor; it never holds work) and warns when it can't. It links untracked per-machine files
-#   (.env.local, .claude/settings.local.json) from the anchor. It launches `claude` with BUS_IDENTITY set to the
+#   (.env.local, .claude/settings.local.json) from the anchor and seeds .claude/HANDOFF.md from the template. It launches `claude` with BUS_IDENTITY set to the
 #   lane's grayboard handle (<repo-short>-NAME, or NAME when it already starts with the short name) and the
 #   grayboard channel loaded, in a pane tagged @lane=NAME. --config-dir runs it on another account
 #   (CLAUDE_CONFIG_DIR). --no-launch makes the worktree and prints the launch command without tmux.
@@ -82,6 +82,19 @@ link_untracked() {
   done
 }
 
+# A new lane gets .claude/HANDOFF.md seeded from $WS/HANDOFF.md.template, and HANDOFF*.md excluded in the repo's
+# shared info/exclude (worktrees share the common git dir), so the handoff never shows as untracked.
+seed_handoff() {
+  local dir=$1 tmpl=$WS/HANDOFF.md.template exclude
+  exclude="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "$exclude")"
+  grep -qxF '.claude/HANDOFF*.md' "$exclude" 2>/dev/null || printf '%s\n' '.claude/HANDOFF*.md' >> "$exclude"
+  [[ -e $dir/.claude/HANDOFF.md ]] && return
+  [[ -f $tmpl ]] || { warn "no $tmpl; $dir has no .claude/HANDOFF.md yet"; return 0; }
+  mkdir -p "$dir/.claude"
+  cp "$tmpl" "$dir/.claude/HANDOFF.md"
+}
+
 ensure_worktree() {
   local root=$1 dir=$2 name=$3 base=$4 detach=$5
   if [[ -d $dir ]]; then
@@ -125,6 +138,7 @@ cmd_up() {
   local dir; dir=$(lane_dir "$dirname" "$name")
   ensure_worktree "$root" "$dir" "$name" "$base" "$detach"
   link_untracked "$root" "$dir"
+  seed_handoff "$dir"
 
   local -a cmd=(env "BUS_IDENTITY=$handle")
   [[ -n $cfg ]] && cmd+=("CLAUDE_CONFIG_DIR=$cfg")

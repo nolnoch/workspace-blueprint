@@ -24,7 +24,9 @@ for dir in "$cwd" "${CLAUDE_PROJECT_DIR:-}"; do
   [ ${#handoffs[@]} -gt 0 ] && break   # nearest dir wins: a worktree lane sees only its own handoff
 done
 [ ${#handoffs[@]} -eq 0 ] && exit 0
-mapfile -t handoffs < <(printf '%s\n' "${handoffs[@]}" | awk '!seen[$0]++')
+uniq=()   # dedupe without mapfile (macOS ships bash 3.2)
+while IFS= read -r f; do uniq+=("$f"); done < <(printf '%s\n' "${handoffs[@]}" | awk '!seen[$0]++')
+handoffs=("${uniq[@]}")
 
 echo "Session ${source:-restarted}: lane handoff(s) found. If you are resuming the lane named in a handoff's title, its CURRENT section is below. The full file is at the path shown; older history is in HANDOFF-archive.md beside it. Ignore any handoff whose lane is not yours."
 for f in "${handoffs[@]}"; do

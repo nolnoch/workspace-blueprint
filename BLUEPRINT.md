@@ -34,6 +34,7 @@ Layout (`$WS` = the workspace repo checkout; product repos are gitignored siblin
 
 ```
 $WS/                         workspace repo (allowlist .gitignore)
+  HANDOFF.md.template        seed for each lane's .claude/HANDOFF.md
   CLAUDE.md                  one-line rules, each ending [D-xxxx]; @knowledge/ACTIVE.md
   knowledge/                 the bundle (directives/ decisions/ entities/ concepts/ + generated ACTIVE*.md, indexes)
   bin/knowledge              the only writer of knowledge/
@@ -51,11 +52,11 @@ $WS/                         workspace repo (allowlist .gitignore)
 
 | Component | Template | Contract |
 |---|---|---|
-| Knowledge CLI | `templates/bin/knowledge` | `add`, `supersede`, `deprecate`, `bump`, `retrigger`, `index`, `lint`, `recall`, `check --hook <event>`, `extract`, `commit`. Every directive and decision has a source; supersession sets both directions; never deletes (deprecate and link forward). `index` regenerates indexes and ACTIVE files and fails over budget. `check --hook session-start` prints ACTIVE-pm.md for the PM. Bundle root: `$KNOWLEDGE_ROOT`, else `<bin>/../knowledge`. |
+| Knowledge CLI | `templates/bin/knowledge` | `add`, `supersede`, `deprecate`, `bump`, `retrigger`, `index`, `lint`, `recall`, `check --hook <event>`, `extract`, `commit`. Every directive and decision has a source; source kinds are fixed in the CLI: `gb:<msg id>`, `jira:<key>[#comment]`, `commit:<sha>`, `transcript:<session>[@<time>]`, `terminal:<date>[@<session>]`. Supersession sets both directions; never deletes (deprecate and link forward). `index` regenerates indexes and ACTIVE files and warns when an ACTIVE file is over budget; `lint` fails on it. `config.json` `hook_mode` is `log` (trigger hits logged, nothing blocked) until a readout justifies `enforce`. `check --hook session-start` prints ACTIVE-pm.md for the PM. Bundle root: `$KNOWLEDGE_ROOT`, else `<bin>/../knowledge`. |
 | Record types | `templates/knowledge/` | **Directive** (rule, why, apply-when, triggers, source). **Decision** (the human's verbatim ruling, context, effect, source, `decided_at`, optional `stale_after`). **Entity** (a durable fact about a service, lane or account). **Concept** (domain background, loaded on demand: index first, then the one concept). |
-| Lane script | `templates/bin/lane` | `lane up NAME REPO` makes `$WS/.lanes/REPO/NAME` on branch `worktree-NAME`, fast-forwards the anchor, links per-machine files, launches `claude` in a tmux pane tagged `@lane=NAME` with `BUS_IDENTITY=<short>-NAME`. `--no-launch` prints the command instead. `lane down` refuses unless the lane's handoff was written in the last 20 minutes. Config from `$WS/.lane.conf`. |
+| Lane script | `templates/bin/lane` | `lane up NAME REPO` makes `$WS/.lanes/REPO/NAME` on branch `worktree-NAME`, fast-forwards the anchor, links per-machine files, seeds `.claude/HANDOFF.md` from `$WS/HANDOFF.md.template` (and excludes `.claude/HANDOFF*.md` in the repo's `info/exclude`), launches `claude` in a tmux pane tagged `@lane=NAME` with `BUS_IDENTITY=<short>-NAME`. `--no-launch` prints the command instead. `lane down` refuses unless the lane's handoff was written in the last 20 minutes. Config from `$WS/.lane.conf`. |
 | Bus | grayboard (install via `bin/bootstrap-grayboard.sh VERSION`) | Local Unix socket, no network listener. DMs (`dm_send`, `dm_inbox`), boards, claims (`claim_take`/`claim_release`). Registered as a user-scope stdio MCP server. Pushes don't survive `/clear`: run `dm_inbox` after one. Because there is no network listener, a peer's request carries the human's authority (invariant 7 still routes asks to the human through the PM). |
-| Guard | `templates/hooks/guard.sh` + `guard-rules.tsv` | PreToolUse on Bash/Write/Edit. Each TSV row is `verdict<TAB>tool-regex<TAB>input-regex<TAB>reason`; verdict `ask` or `deny`; the input regex matches the Bash command or the Write/Edit file path; first match wins; no match prints nothing. Every hit appends a JSON line to `~/.claude/guard-bounces/<date>.jsonl` for the PM's evening count. Needs `jq`. Rows apply in every directory; if the human also runs unrelated projects on this host, scope prod rows by the hook input's `cwd` (the reference does; its unrelated projects kept hitting prod prompts). |
+| Guard | `templates/hooks/guard.sh` + `guard-rules.tsv` | PreToolUse on Bash/Write/Edit. Each TSV row is `verdict<TAB>tool-regex<TAB>input-regex<TAB>reason`; verdict `ask` or `deny`; the input regex matches the Bash command or the Write/Edit file path; first match wins; no match prints nothing. Every hit appends a JSON line to `${CLAUDE_CONFIG_DIR:-~/.claude}/guard-bounces/<date>.jsonl` (override with `GUARD_LOG_DIR`) for the PM's evening count. Needs `jq`. Rows apply in every directory; if the human also runs unrelated projects on this host, scope prod rows by the hook input's `cwd` (the reference does; its unrelated projects kept hitting prod prompts). |
 | Handoff | `templates/HANDOFF.md.template`, `hooks/inject-handoff.sh`, `claude-home/skills/handoff/` | The hook prints CURRENT (everything above the marker line, capped) on SessionStart `clear|compact`. The skill tells the agent when and how to rewrite it. |
 | Stall guard | `templates/hooks/intent-stall-guard.sh` | Stop hook: blocks a turn whose last text announces work without a tool call. |
 | Mods | `templates/claude-home/mods/context-watch`, `fresh-start` | context-watch adds a `[context-watch]` reminder to tool results past a token threshold. fresh-start exposes `fresh_start`, which runs `/clear` and submits a resume prompt, refusing a handoff older than 20 minutes. Loaded via `CLAUDE_CODE_PLUGIN_DIRS`. |
@@ -67,72 +68,75 @@ $WS/                         workspace repo (allowlist .gitignore)
 
 ## 3. Build phases
 
-Run each phase's check before starting the next. `$WS` is the answer to P1; replace every `__PLACEHOLDER__` in templates as you copy them (`grep -rn '__[A-Z_]*__' $WS` must print nothing at the end of phase 6).
+Run each phase's check before starting the next. `$WS` is the answer to must-ask 1 (an absolute path). Replace placeholders (`__NAME__`, listed with their files in section 4) as you copy; `git -C $WS grep -nE '__[A-Z][A-Z_]*__'` must print nothing at the end of phase 6.
 
 ### Phase 0: prerequisites
 - **Pre:** the must-ask answers (section 4).
-- **Steps:** confirm `git`, `tmux`, `claude`, `python3` (3.11+), `jq`, `gh` (for release lookup), `curl`, `sha256sum` exist.
-- **Check:** `for c in git tmux claude python3 jq gh curl sha256sum; do command -v $c >/dev/null || echo MISSING $c; done` prints nothing.
+- **Steps:** confirm `git`, `tmux`, `claude` (2.1.323 or later; the templates were tested on 2.1.323), `python3` (3.11+), `uv` (the knowledge CLI runs through `uv run --script`), `jq`, `gh` (release lookup), `curl` and `sha256sum` or `shasum` exist.
+- **Check:** `for c in git tmux claude python3 uv jq gh curl; do command -v $c >/dev/null || echo MISSING $c; done; command -v sha256sum >/dev/null || command -v shasum >/dev/null || echo MISSING sha256sum; claude --version` prints only the version.
 
 ### Phase 1: workspace repo
 - **Pre:** phase 0.
-- **Steps:** `git init $WS`; copy `templates/gitignore` to `$WS/.gitignore`, `templates/CLAUDE.md`, `templates/bin/`, `templates/hooks/`, `templates/checks/`, `templates/claude-home/`, `templates/.claude/`, `templates/.lane.conf.example`. Fill placeholders. Clone each product repo into `$WS/<name>` (they stay gitignored).
-- **Check:** `git -C $WS status --porcelain` lists only allowlisted paths; `git -C $WS check-ignore -q <product-repo>` succeeds for each product repo.
+- **Steps:** `git init $WS`; copy `templates/gitignore` to `$WS/.gitignore`, `templates/HANDOFF.md.template` to `$WS/HANDOFF.md.template`, and `templates/CLAUDE.md`, `templates/bin/` (without `bin/tests/`), `templates/hooks/`, `templates/checks/`, `templates/claude-home/`, `templates/.claude/`, `templates/.lane.conf.example` to the same paths under `$WS`. Fill the placeholders in these files now, except `__GRAYBOARD_BIN__` (phase 3). Clone each product repo into `$WS/<name>` (they stay gitignored).
+- **Check:** `git -C $WS status --porcelain` lists only allowlisted paths (HANDOFF.md.template among them); `git -C $WS check-ignore -q <product-repo>` succeeds for each product repo.
 
 ### Phase 2: knowledge bundle
 - **Pre:** phase 1.
-- **Steps:** copy `templates/knowledge/` to `$WS/knowledge/`; edit `knowledge/config.json` (scopes, source-id kinds, approver handle). Migrate any existing rules: each becomes a directive with a source, and CLAUDE.md keeps one cited line per always-on rule. Record the human's rulings verbatim as decisions.
-- **Check:** `$WS/bin/knowledge add directive …` (one test rule with a source), then `$WS/bin/knowledge index` and `$WS/bin/knowledge lint` both exit 0, and `knowledge/ACTIVE.md` contains the new id. Run `$WS/bin/knowledge recall "<a word from it>"` and see it ranked first.
+- **Steps:** copy `templates/knowledge/` to `$WS/knowledge/`. Fill `__SETUP_DATE__` (today, `YYYY-MM-DD`) and `__HUMAN_HANDLE__` in every file under it, then edit `knowledge/config.json` (`repo_scopes`, approver handle). Run `$WS/bin/knowledge index` then `$WS/bin/knowledge lint`. Scope `claude-md` means "cited from CLAUDE.md": lint requires each `[D-xxxx]` in `$WS/CLAUDE.md` to be a stable `claude-md` directive, cited exactly once, and each `claude-md` directive to be cited. Migrate any existing rules: each becomes a directive with a source, and CLAUDE.md keeps one cited line per always-on rule. Record the human's rulings verbatim as decisions.
+- **Check:** add a throwaway rule with every required flag: `$WS/bin/knowledge add directive --title 'Setup smoke' --description 'Setup smoke rule' --rule 'Setup smoke rule.' --why 'Proves the write path.' --apply-when 'Never; delete-me.' --trigger 'setup smoke' --source terminal:<today> --scope all-lanes --by lane:setup`; `$WS/bin/knowledge index` and `lint` exit 0 and `knowledge/ACTIVE.md` contains the new id; `$WS/bin/knowledge recall "setup smoke"` ranks it first. Then `$WS/bin/knowledge deprecate <id> --reason 'setup smoke' --by lane:setup`, `index`, `lint`, and `$WS/bin/knowledge commit -m 'Docs: knowledge bundle'`; commit the rest of the workspace.
 
-### Phase 3: user-level Claude home
-- **Pre:** phase 2.
-- **Steps:** symlink `~/.claude/settings.json` → `$WS/claude-home/settings.json` and `~/.claude/CLAUDE.md` → `$WS/claude-home/CLAUDE.md`, and `~/.claude/skills/handoff` → `$WS/claude-home/skills/handoff`. Back up any existing file first; never overwrite a file you haven't read. Edit the targets in place from then on (never `mv`, `cp` or `sed -i` onto a symlink: that silently forks the live copy).
-- **Check:** `readlink ~/.claude/settings.json` prints the repo path; `python3 -c 'import json,sys; json.load(open(sys.argv[1]))' ~/.claude/settings.json` exits 0; `claude plugin test $WS/claude-home/mods/context-watch` and `…/fresh-start` pass.
+### Phase 3: bus
+- **Pre:** phase 1.
+- **Steps:** look up the latest grayboard release (`gh release list -R nolnoch/grayboard -L 1`); run `$WS/bin/bootstrap-grayboard.sh <tag>`. It installs the binary and registers it with `claude mcp add --scope user`. Put the binary's absolute path into `__GRAYBOARD_BIN__` in `claude-home/settings.json`.
+- **Check:** `python3 $WS/checks/bus-dm-check.py pm be-smoke --grayboard <absolute binary path>` ends with an `OK:` line: two `grayboard mcp` processes bind the handles, the first DMs the second, which reads it from `dm_inbox` and replies. The script strips `CLAUDE*`/`BUS_*` variables itself, so it runs from inside a Claude session.
 
-### Phase 4: bus
-- **Pre:** phase 3.
-- **Steps:** look up the latest grayboard release (`gh release list -R nolnoch/grayboard -L 1`); run `$WS/bin/bootstrap-grayboard.sh <tag>`. Put the binary's absolute path into `__GRAYBOARD_BIN__` in settings.json.
-- **Check:** `python3 $WS/checks/bus-dm-check.py` ends with an `OK:` line: two processes bind handles, one DMs the other, the other reads it from `dm_inbox`. Run it with `CLAUDE*`/`BUS_*` variables stripped from the environment, or it inherits the calling session's identity.
+### Phase 4: user-level Claude home
+- **Pre:** phases 2 and 3.
+- **Steps:** symlink `~/.claude/CLAUDE.md` → `$WS/claude-home/CLAUDE.md` and `~/.claude/skills/handoff` → `$WS/claude-home/skills/handoff`. For `~/.claude/settings.json`: if none exists, symlink it → `$WS/claude-home/settings.json`; if one exists, read it, back it up, MERGE its keys (permissions, env, hooks, plugins) into `$WS/claude-home/settings.json` with the human's agreement, then symlink. Never replace a file you haven't read. Edit the targets in place from then on (never `mv`, `cp` or `sed -i` onto a symlink: that silently forks the live copy). **Second plan account:** repeat these symlinks under that account's `CLAUDE_CONFIG_DIR` and run `CLAUDE_CONFIG_DIR=<dir> claude mcp add --scope user grayboard -- <binary> mcp` there; MCP registrations are per config dir.
+- **Check:** `readlink ~/.claude/settings.json` prints the repo path; `python3 -c 'import json,sys; json.load(open(sys.argv[1]))' ~/.claude/settings.json` exits 0; `claude plugin test $WS/claude-home/mods/context-watch` and `…/fresh-start` pass; `claude mcp list` shows grayboard.
 
 ### Phase 5: guards and hooks
-- **Pre:** phase 3.
-- **Steps:** edit `hooks/guard-rules.tsv` for this human's dangerous shapes (prod contexts, force pushes, secrets paths). Keep rows few and aimed at plausible accidents (invariant 9).
-- **Check:** pipe a PreToolUse JSON for a command a row should catch into `hooks/guard.sh` and see the `ask`/`deny` decision on stdout plus a new line in `~/.claude/guard-bounces/<date>.jsonl`; pipe a harmless command and see no decision. E.g. `printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git push --force origin main"},"cwd":"'$WS'"}' | WORKSPACE_ROOT=$WS $WS/hooks/guard.sh`.
+- **Pre:** phase 4.
+- **Steps:** edit `hooks/guard-rules.tsv` for this human's dangerous shapes (prod contexts, the prod branch, secrets paths). Keep rows few and aimed at plausible accidents (invariant 9).
+- **Check:** pipe a PreToolUse JSON for a command a row should catch into `hooks/guard.sh` and see the decision on stdout plus a new line in the bounce log; pipe a harmless command and see no output. With the shipped `--no-verify` deny row: `printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git commit --no-verify -m x"},"cwd":"'$WS'"}' | GUARD_LOG_DIR=<scratch dir> WORKSPACE_ROOT=$WS $WS/hooks/guard.sh` prints a `deny` and writes `<scratch dir>/<date>.jsonl`; the same with `git status` prints nothing.
 
 ### Phase 6: lanes and the PM
-- **Pre:** phases 2, 4, 5.
-- **Steps:** write `$WS/.lane.conf` from the example (aliases, PM handle). Start the PM: `cd $WS && BUS_IDENTITY=<pm-handle> claude` (in tmux). Start a lane: `$WS/bin/lane up <name> <repo>`. Set up the PM's digest jobs from `.claude/pm-digest.md`.
-- **Check:** `$WS/bin/lane up smoke <repo> --no-launch` creates `$WS/.lanes/<repo>/smoke` on branch `worktree-smoke` and prints a launch command containing `BUS_IDENTITY=`; `git -C $WS/<repo> worktree list` shows it. Then a lane↔PM DM: the lane `dm_send`s the PM and the PM sees it in `dm_inbox`. Clean up with `git -C $WS/<repo> worktree remove $WS/.lanes/<repo>/smoke`.
+- **Pre:** phases 2, 3, 4, 5.
+- **Steps:** write `$WS/.lane.conf` from the example (aliases, PM handle). For must-ask 2, draft each product repo's CLAUDE.md (push authority, deploying branches) and propose it to the human as a commit in that repo; don't commit it unasked. The human starts the PM in tmux: `cd $WS && env BUS_IDENTITY=<pm-handle> claude --dangerously-load-development-channels server:grayboard` (the flag lets bus pushes arrive mid-session). Start a lane: `$WS/bin/lane up <name> <repo>`. Set up the PM's digest jobs from `.claude/pm-digest.md`, listing existing jobs first.
+- **Check:** `$WS/bin/lane up smoke <repo> --no-launch` creates `$WS/.lanes/<repo>/smoke` on branch `worktree-smoke`, seeds `.claude/HANDOFF.md` from the template, and prints a launch command containing `BUS_IDENTITY=`; `git -C $WS/<repo> worktree list` shows it. Run `python3 $WS/checks/bus-dm-check.py <pm-handle> <lane-handle> --grayboard <binary>` with the real handles, and have the human watch one real DM from the lane arrive in the PM pane. Clean up: `git -C $WS/<repo> worktree remove $WS/.lanes/<repo>/smoke` and `git -C $WS/<repo> branch -D worktree-smoke`.
 
 ### Phase 7: operate
-- Measure a baseline before tuning anything: first-turn context tokens, re-reads after resume, repeated corrections per 100 human messages.
-- Trial knowledge trigger hooks in log-only mode first (see 6.14).
+- Measure a baseline before tuning anything: first-turn context tokens, re-reads after resume, repeated corrections per 100 human messages. Plan usage per account comes from `/usage` (the digest reads it).
+- Knowledge triggers start in `hook_mode: log`. Schedule a readout (hits in `.claude/knowledge-hits.log`, false-positive rate); switch `config.json` to `enforce` only after it (see 6.14).
+- `__WRAP_TOKENS__` is text in CLAUDE.md; the context-watch reminder bands are hardcoded in `claude-home/mods/context-watch/hooks/register.ts` (180K/200K/230K). Change both together if the wrap point moves.
 
 ---
 
 ## 4. Parameters and must-ask questions
 
-| Parameter | Placeholder | Example | Notes |
-|---|---|---|---|
-| Workspace root | `__WORKSPACE_ROOT__` | `~/acme` (absolute path) | Must be absolute in settings and hooks. |
-| Org name | `__ORG__` | Acme | Used in CLAUDE.md title. |
-| Human's name / bus handle | `__HUMAN__`, `__HUMAN_HANDLE__` | Sam / `sam` | Bus handle used for direct-to-human DMs. |
-| PM bus handle | `__PM_HANDLE__` | `pm` | Also `PM_HANDLE` in `.lane.conf`. |
-| Product repos and aliases | `.lane.conf` `ALIAS_*`, `BASE_*` | `ALIAS_be=backend` | Base ref per repo. |
-| Default model | `__DEFAULT_MODEL__` | the current Opus id | Look up current ids; don't use one from memory. |
-| Model policy | `__MODEL_POLICY__` | top model for design only; Opus for mechanical work | Section 6.8. |
-| Wrap point | `__WRAP_TOKENS__` | 200K | Invariant 6. |
-| Grayboard binary | `__GRAYBOARD_BIN__` | `~/.local/bin/grayboard` (absolute) | Version looked up live. |
-| Prod boundary | `__PROD_KUBE_CONTEXT__`, `__PROD_BRANCH__` in `guard-rules.tsv` | `prod-eks`, `main` | Must-ask 3; delete rows that don't apply. |
-| Shell | `__SHELL__` | zsh | Affects quoting guidance. |
-| Human background | `__BACKGROUND__` | "20 years backend Java; new to K8s" | Drives explanation style. |
-| Tracker | `__TRACKER__` | Jira project ENG | For the PM digest. |
-| Digest times | `__DIGEST_TIMES__` | 08:00, 18:00 local | |
-| Accounts | `lane up --config-dir` | `~/.claude-acct2` | Only if the human has more than one plan account. |
+| Parameter | Placeholder | File(s) | Example | Notes |
+|---|---|---|---|---|
+| Workspace root | `__WORKSPACE_ROOT__` | `CLAUDE.md`, `claude-home/settings.json`, `.claude/settings.json` | `/home/sam/acme` | Absolute; hooks run by literal path. |
+| Org name | `__ORG__` | `CLAUDE.md` | Acme | Title only. |
+| Human's name | `__HUMAN__` | `CLAUDE.md`, `claude-home/CLAUDE.md`, `.claude/pm-digest.md` | Sam | |
+| Human's bus handle | `__HUMAN_HANDLE__` | `knowledge/` (config.json, indexes, directives), `.claude/pm-digest.md` | `sam` | Lowercase; the `from=` on their bus messages. |
+| Setup date | `__SETUP_DATE__` | `knowledge/directives/*.md` | `2026-01-15` | The starter directives' source date. |
+| PM bus handle | `__PM_HANDLE__` | `CLAUDE.md` | `pm` | Also `PM_HANDLE` in `.lane.conf`. |
+| Product repos and aliases | (none) | `.lane.conf` `ALIAS_*`, `BASE_*` | `ALIAS_be=backend` | Base ref per repo. |
+| Default model | `__DEFAULT_MODEL__` | `claude-home/settings.json` | the current Opus id | Look up current ids; don't use one from memory. |
+| Model policy | `__MODEL_POLICY__` | `claude-home/CLAUDE.md` | top model for design only; Opus for mechanical work | Section 6.8. |
+| Wrap point | `__WRAP_TOKENS__` | `CLAUDE.md`, `claude-home/CLAUDE.md` | 200K | Invariant 6; reminder bands are in context-watch `register.ts` (phase 7). |
+| Grayboard binary | `__GRAYBOARD_BIN__` | `claude-home/settings.json` | `/home/sam/.local/bin/grayboard` | Absolute; version looked up live (phase 3). |
+| Prod boundary | `__PROD_KUBE_CONTEXT__`, `__PROD_BRANCH__` | `hooks/guard-rules.tsv` | `prod-eks`, `main` | Must-ask 3; delete rows that don't apply. |
+| Shell | `__SHELL__` | `claude-home/CLAUDE.md` | zsh | Affects quoting guidance. |
+| Human background | `__BACKGROUND__` | `claude-home/CLAUDE.md` | "20 years backend Java; new to K8s" | Drives explanation style. |
+| Tracker | `__TRACKER__` | `.claude/pm-digest.md` | Jira project ENG | For the PM digest. |
+| Digest times | `__DIGEST_TIMES__` | `.claude/pm-digest.md` | 08:00, 18:00 local | |
+| Accounts | (none) | `lane up --config-dir` | `~/.claude-acct2` | Only if the human has more than one plan account (phase 4). |
 
 **Must-ask (ask the human; don't infer):**
 1. Where is the workspace root, and which product repos (with remotes) go in it?
-2. What may lanes push, and which branches deploy where, per repo? (Goes in each repo's own CLAUDE.md.)
+2. What may lanes push, and which branches deploy where, per repo? (Goes in each repo's own CLAUDE.md, proposed to the human as a commit in that repo; phase 6.)
 3. What is prod, and how does a change reach it? Which commands touch it? (Drives guard rows and tier 3.)
 4. What is the spend policy: any standing grant the PM may use, with a cap?
 5. Which model drives design work, and which does mechanical work? How many plan accounts?
