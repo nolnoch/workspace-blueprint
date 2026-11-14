@@ -8,4 +8,4 @@ ALIAS_be=backend
 ALIAS_fe=frontend
 # Default base ref per alias (else origin/HEAD, origin/main, main):
 BASE_be=origin/main
-BASE_fe=origin/dev
+BASE_fe=origin/main

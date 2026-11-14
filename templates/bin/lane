@@ -25,7 +25,7 @@
 # task: a side worktree for a lane's audit or bisect at .lanes/REPO/LANE.TASK, detached at --ref (default the
 #   lane's HEAD). The lane owns it.
 # down: sends /exit, but only when the lane wrote .claude/HANDOFF*.md in the last 20 minutes (--force skips).
-# ls: every pane tagged @lane, with its directory and command.
+# ls: every pane tagged @lane in this workspace (@lane_ws), with its directory and command.
 set -euo pipefail
 
 WS=${WORKSPACE_ROOT:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}
@@ -54,7 +54,11 @@ repo_root() { if [[ $1 == "$WS_REPO" ]]; then printf '%s\n' "$WS"; else printf '
 lane_dir() { printf '%s\n' "$WS/.lanes/$1/$2"; }
 check_name() { [[ $2 =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$1: NAME must be lowercase letters, digits and dashes"; }
 handle_of() { local short=$1 name=$2; if [[ $name == "$short" || $name == "$short"-* ]]; then printf '%s\n' "$name"; else printf '%s-%s\n' "$short" "$name"; fi; }
-pane_of() { tmux list-panes -a -F '#{pane_id} #{@lane}' 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'; }
+# Panes carry @lane=NAME and @lane_ws=$WS: a tmux server is shared across workspaces, so every lookup filters on both.
+pane_of() {
+  tmux list-panes -a -F '#{pane_id}	#{@lane}	#{@lane_ws}' 2>/dev/null \
+    | awk -F'\t' -v n="$1" -v ws="$WS" '$2 == n && $3 == ws {print $1; exit}'
+}
 
 default_base() {
   local short=$1 root=$2 v="BASE_$1" ref
@@ -171,6 +175,7 @@ cmd_up() {
       tmux select-layout -t "$win" tiled
     fi
     tmux set-option -p -t "$pane" @lane "$name"
+    tmux set-option -p -t "$pane" @lane_ws "$WS"
   fi
   tmux select-pane -t "$pane" -T "$name"
   tmux send-keys -t "$pane" -l "$line"
@@ -207,7 +212,8 @@ cmd_down() {
 }
 
 cmd_ls() {
-  tmux list-panes -a -F '#{@lane}	#{pane_id}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null | awk -F'\t' '$1 != ""' || true
+  tmux list-panes -a -F '#{@lane}	#{pane_id}	#{pane_current_command}	#{pane_current_path}	#{@lane_ws}' 2>/dev/null \
+    | awk -F'\t' -v ws="$WS" '$1 != "" && $5 == ws {print $1 "\t" $2 "\t" $3 "\t" $4}' || true
 }
 
 case ${1:-} in

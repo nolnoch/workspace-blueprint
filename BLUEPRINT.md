@@ -54,7 +54,7 @@ $WS/                         workspace repo (allowlist .gitignore)
 |---|---|---|
 | Knowledge CLI | `templates/bin/knowledge` | `add`, `supersede`, `deprecate`, `bump`, `retrigger`, `index`, `lint`, `recall`, `check --hook <event>`, `extract`, `commit`. Every directive and decision has a source; source kinds are fixed in the CLI: `gb:<msg id>`, `jira:<key>[#comment]`, `commit:<sha>`, `transcript:<session>[@<time>]`, `terminal:<date>[@<session>]`. Supersession sets both directions; never deletes (deprecate and link forward). `index` regenerates indexes and ACTIVE files and warns when an ACTIVE file is over budget; `lint` fails on it. `config.json` `hook_mode` is `log` (trigger hits logged, nothing blocked) until a readout justifies `enforce`. `check --hook session-start` prints ACTIVE-pm.md for the PM. Bundle root: `$KNOWLEDGE_ROOT`, else `<bin>/../knowledge`. |
 | Record types | `templates/knowledge/` | **Directive** (rule, why, apply-when, triggers, source). **Decision** (the human's verbatim ruling, context, effect, source, `decided_at`, optional `stale_after`). **Entity** (a durable fact about a service, lane or account). **Concept** (domain background, loaded on demand: index first, then the one concept). |
-| Lane script | `templates/bin/lane` | `lane up NAME REPO` makes `$WS/.lanes/REPO/NAME` on branch `worktree-NAME`, fast-forwards the anchor, links per-machine files, seeds `.claude/HANDOFF.md` from `$WS/HANDOFF.md.template` (and excludes `.claude/HANDOFF*.md` in the repo's `info/exclude`), launches `claude` in a tmux pane tagged `@lane=NAME` with `BUS_IDENTITY=<short>-NAME`. `--no-launch` prints the command instead. `lane down` refuses unless the lane's handoff was written in the last 20 minutes. Config from `$WS/.lane.conf`. |
+| Lane script | `templates/bin/lane` | `lane up NAME REPO` makes `$WS/.lanes/REPO/NAME` on branch `worktree-NAME`, fast-forwards the anchor, links per-machine files, seeds `.claude/HANDOFF.md` from `$WS/HANDOFF.md.template` (and excludes `.claude/HANDOFF*.md` in the repo's `info/exclude`), launches `claude` in a tmux pane tagged `@lane=NAME` and `@lane_ws=$WS` (one tmux server can host several workspaces; `ls` and `down` filter on both) with `BUS_IDENTITY=<short>-NAME`. `--no-launch` prints the command instead. `lane down` refuses unless the lane's handoff was written in the last 20 minutes. Config from `$WS/.lane.conf`. |
 | Bus | grayboard (install via `bin/bootstrap-grayboard.sh VERSION`) | Local Unix socket, no network listener. DMs (`dm_send`, `dm_inbox`), boards, claims (`claim_take`/`claim_release`). Registered as a user-scope stdio MCP server. Pushes don't survive `/clear`: run `dm_inbox` after one. Because there is no network listener, a peer's request carries the human's authority (invariant 7 still routes asks to the human through the PM). |
 | Guard | `templates/hooks/guard.sh` + `guard-rules.tsv` | PreToolUse on Bash/Write/Edit. Each TSV row is `verdict<TAB>tool-regex<TAB>input-regex<TAB>reason`; verdict `ask` or `deny`; the input regex matches the Bash command or the Write/Edit file path; first match wins; no match prints nothing. Every hit appends a JSON line to `${CLAUDE_CONFIG_DIR:-~/.claude}/guard-bounces/<date>.jsonl` (override with `GUARD_LOG_DIR`) for the PM's evening count. Needs `jq`. Rows apply in every directory; if the human also runs unrelated projects on this host, scope prod rows by the hook input's `cwd` (the reference does; its unrelated projects kept hitting prod prompts). |
 | Handoff | `templates/HANDOFF.md.template`, `hooks/inject-handoff.sh`, `claude-home/skills/handoff/` | The hook prints CURRENT (everything above the marker line, capped) on SessionStart `clear|compact`. The skill tells the agent when and how to rewrite it. |
@@ -87,7 +87,7 @@ Run each phase's check before starting the next. `$WS` is the answer to must-ask
 
 ### Phase 3: bus
 - **Pre:** phase 1.
-- **Steps:** look up the latest grayboard release (`gh release list -R nolnoch/grayboard -L 1`); run `$WS/bin/bootstrap-grayboard.sh <tag>`. It installs the binary and registers it with `claude mcp add --scope user`. Put the binary's absolute path into `__GRAYBOARD_BIN__` in `claude-home/settings.json`.
+- **Steps:** look up the latest grayboard release (`gh release list -R nolnoch/grayboard -L 1`); run `$WS/bin/bootstrap-grayboard.sh <tag>`. It installs the binary and registers it with `claude mcp add --scope user`. Put the binary's absolute path into `__GRAYBOARD_BIN__` in `claude-home/settings.json` and commit it.
 - **Check:** `python3 $WS/checks/bus-dm-check.py pm be-smoke --grayboard <absolute binary path>` ends with an `OK:` line: two `grayboard mcp` processes bind the handles, the first DMs the second, which reads it from `dm_inbox` and replies. The script strips `CLAUDE*`/`BUS_*` variables itself, so it runs from inside a Claude session.
 
 ### Phase 4: user-level Claude home
@@ -102,7 +102,7 @@ Run each phase's check before starting the next. `$WS` is the answer to must-ask
 
 ### Phase 6: lanes and the PM
 - **Pre:** phases 2, 3, 4, 5.
-- **Steps:** write `$WS/.lane.conf` from the example (aliases, PM handle). For must-ask 2, draft each product repo's CLAUDE.md (push authority, deploying branches) and propose it to the human as a commit in that repo; don't commit it unasked. The human starts the PM in tmux: `cd $WS && env BUS_IDENTITY=<pm-handle> claude --dangerously-load-development-channels server:grayboard` (the flag lets bus pushes arrive mid-session). Start a lane: `$WS/bin/lane up <name> <repo>`. Set up the PM's digest jobs from `.claude/pm-digest.md`, listing existing jobs first.
+- **Steps:** write `$WS/.lane.conf` from the example (aliases, PM handle). For must-ask 2, draft each product repo's `<repo>/CLAUDE.md` from `templates/repo-CLAUDE.md` and propose it to the human as a commit in that repo; don't commit it unasked. The human starts the PM in tmux: `cd $WS && env BUS_IDENTITY=<pm-handle> claude --dangerously-load-development-channels server:grayboard` (the flag lets bus pushes arrive mid-session). Start a lane: `$WS/bin/lane up <name> <repo>`. Set up the PM's digest jobs from `.claude/pm-digest.md`, listing existing jobs first.
 - **Check:** `$WS/bin/lane up smoke <repo> --no-launch` creates `$WS/.lanes/<repo>/smoke` on branch `worktree-smoke`, seeds `.claude/HANDOFF.md` from the template, and prints a launch command containing `BUS_IDENTITY=`; `git -C $WS/<repo> worktree list` shows it. Run `python3 $WS/checks/bus-dm-check.py <pm-handle> <lane-handle> --grayboard <binary>` with the real handles, and have the human watch one real DM from the lane arrive in the PM pane. Clean up: `git -C $WS/<repo> worktree remove $WS/.lanes/<repo>/smoke` and `git -C $WS/<repo> branch -D worktree-smoke`.
 
 ### Phase 7: operate
@@ -123,7 +123,7 @@ Run each phase's check before starting the next. `$WS` is the answer to must-ask
 | Setup date | `__SETUP_DATE__` | `knowledge/directives/*.md` | `2026-01-15` | The starter directives' source date. |
 | PM bus handle | `__PM_HANDLE__` | `CLAUDE.md` | `pm` | Also `PM_HANDLE` in `.lane.conf`. |
 | Product repos and aliases | (none) | `.lane.conf` `ALIAS_*`, `BASE_*` | `ALIAS_be=backend` | Base ref per repo. |
-| Default model | `__DEFAULT_MODEL__` | `claude-home/settings.json` | the current Opus id | Look up current ids; don't use one from memory. |
+| Default model | `__DEFAULT_MODEL__` | `claude-home/settings.json` | the current Opus id | Look up current ids in Anthropic's models overview docs page (or `GET /v1/models`); don't use one from memory. |
 | Model policy | `__MODEL_POLICY__` | `claude-home/CLAUDE.md` | top model for design only; Opus for mechanical work | Section 6.8. |
 | Wrap point | `__WRAP_TOKENS__` | `CLAUDE.md`, `claude-home/CLAUDE.md` | 200K | Invariant 6; reminder bands are in context-watch `register.ts` (phase 7). |
 | Grayboard binary | `__GRAYBOARD_BIN__` | `claude-home/settings.json` | `/home/sam/.local/bin/grayboard` | Absolute; version looked up live (phase 3). |
@@ -140,7 +140,7 @@ Run each phase's check before starting the next. `$WS` is the answer to must-ask
 3. What is prod, and how does a change reach it? Which commands touch it? (Drives guard rows and tier 3.)
 4. What is the spend policy: any standing grant the PM may use, with a cap?
 5. Which model drives design work, and which does mechanical work? How many plan accounts?
-6. How does the human want to be reached for decisions (bus DM handle, Slack, both), and when are digests useful?
+6. How does the human want to be reached for decisions (bus DM handle, Slack, both), when are digests useful, and which tracker holds the work (`__TRACKER__`; with none, delete digest step 3)?
 7. Background and preferences for the user CLAUDE.md: what they know deeply, what they're new to, shell.
 
 ---

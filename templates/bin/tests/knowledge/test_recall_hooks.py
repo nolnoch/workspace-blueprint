@@ -118,6 +118,11 @@ class Extract(Case):
         self.extract()
         self.assertEqual([r[3] for r in self.recall_lines("s6")], ["still read"])
 
+    def test_a_fresh_config_dir_without_projects_extracts_nothing(self):
+        missing = str(self.projects)  # not created until a test writes a transcript
+        self.assertEqual(self.k("extract", "--projects-dir", missing, "--quiet").returncode, 0)
+        self.assertNotEqual(self.k("extract", "--projects-dir", missing, "--project", "x", check=False).returncode, 0)
+
     def test_removing_the_manifest_rebuilds_live_extracts_and_keeps_aged_out_ones(self):
         src = self.project() / "live.jsonl"
         src.write_text(jsonl(record("user", "live text")))
@@ -133,7 +138,8 @@ class Extract(Case):
         self.assertEqual([r[3] for r in self.recall_lines("aged")], ["only copy"])
 
     def test_a_failed_first_extract_still_tells_recall_to_run_extract(self):
-        self.assertEqual(self.k("extract", "--projects-dir", str(self.projects), check=False).returncode, 2)
+        self.assertEqual(self.k("extract", "--projects-dir", str(self.projects), "--project", "nope",
+                                check=False).returncode, 2)
         self.assertTrue((self.root / ".recall" / ".lock").exists())
         out = self.k("recall", "anything", "--kind", "transcript", check=False).stdout
         self.assertIn("run `knowledge extract`", out)

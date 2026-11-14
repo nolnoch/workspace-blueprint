@@ -1164,7 +1164,7 @@ def workspace_project_keys(projects_dir: Path) -> list[str]:
     """The workspace's own transcript directory and those under it: anchors, lanes and worktrees, not `-tmp-` rehearsals."""
     key = project_key(CFG.workspace_root)
     if not projects_dir.is_dir():
-        raise KnowledgeError(f"no transcript directory {projects_dir}")
+        return []  # a fresh config dir has no transcripts yet: nothing to extract
     return sorted(p.name for p in projects_dir.iterdir() if p.is_dir() and (p.name == key or p.name.startswith(key + "-")))
 
 
@@ -1265,7 +1265,7 @@ def extract_projects(args, recall: Path) -> int:
     projects_dir = args.projects_dir or claude_projects_dir()
     keys = args.project or workspace_project_keys(projects_dir)
     if args.all_projects:
-        keys = sorted(p.name for p in projects_dir.iterdir() if p.is_dir())
+        keys = sorted(p.name for p in projects_dir.iterdir() if p.is_dir()) if projects_dir.is_dir() else []
     files = new_lines = 0
     for key in keys:
         d = projects_dir / key
