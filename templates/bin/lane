@@ -28,7 +28,7 @@
 # ls: every pane tagged @lane, with its directory and command.
 set -euo pipefail
 
-WS=${WORKSPACE_ROOT:-$HOME/workspace}
+WS=${WORKSPACE_ROOT:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}
 WS_REPO=workspace
 PM_HANDLE=pm
 LANES_WINDOW=lanes

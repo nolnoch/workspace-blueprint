@@ -11,6 +11,7 @@
 !/claude-home/
 !/knowledge/
 !/.lane.conf.example
+!/HANDOFF.md.template
 # The PM's project settings and digest procedure; the rest of .claude/ is per-machine session state.
 !/.claude/
 /.claude/*

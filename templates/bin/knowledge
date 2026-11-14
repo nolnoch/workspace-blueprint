@@ -136,10 +136,12 @@ DEFAULT_CONFIG: dict = {
     "global_claude_md": "CLAUDE.md",  # a second CLAUDE.md (from workspace_root) whose [D-xxxx] cites count
     "correction_cue_regex": None,  # replaces CORRECTION_CUE_DEFAULT
     "commit_prefix": "Docs:",      # `knowledge commit` subject prefix; "" for none
+    "hook_mode": "log",            # stop/pretooluse hits: "log" only records them; "enforce" also blocks
 }
 CONFIG_TYPES = {"human": str, "workspace_root": str, "lanes_dir": str, "repo_scopes": dict, "scopes": (str, type(None)),
                 "active_token_budget": int, "decision_window_days": int, "peer_boards_as_human": list,
-                "global_claude_md": str, "correction_cue_regex": (str, type(None)), "commit_prefix": str}
+                "global_claude_md": str, "correction_cue_regex": (str, type(None)), "commit_prefix": str,
+                "hook_mode": str}
 
 
 @dataclass
@@ -155,6 +157,7 @@ class Config:
     global_claude_md: Path
     correction_cue: re.Pattern
     commit_prefix: str
+    hook_mode: str
 
     @classmethod
     def load(cls, root: Path) -> "Config":
@@ -179,6 +182,8 @@ class Config:
         for repo, scope in c["repo_scopes"].items():
             if not isinstance(scope, str) or not SCOPE_RE.match(scope):
                 raise KnowledgeError(f"{path}: repo_scopes[{repo!r}] = {scope!r} must be one lowercase scope")
+        if c["hook_mode"] not in ("log", "enforce"):
+            raise KnowledgeError(f"{path}: hook_mode must be \"log\" or \"enforce\", not {c['hook_mode']!r}")
         if not all(isinstance(b, str) for b in c["peer_boards_as_human"]):
             raise KnowledgeError(f"{path}: peer_boards_as_human must be a list of board names")
         try:
@@ -195,7 +200,7 @@ class Config:
                    decision_window_days=c["decision_window_days"],
                    peer_boards_as_human=tuple(c["peer_boards_as_human"]),
                    global_claude_md=ws / os.path.expanduser(c["global_claude_md"]), correction_cue=cue,
-                   commit_prefix=c["commit_prefix"].strip())
+                   commit_prefix=c["commit_prefix"].strip(), hook_mode=c["hook_mode"])
 
     def kind_blurbs(self) -> dict[str, str]:
         return {
@@ -1120,6 +1125,8 @@ def cmd_check(args) -> int:
     if not hits:
         return 0
     log_hits(root, args.hook, cwd, hits, text)
+    if CFG.hook_mode == "log":
+        return 0  # trial mode: the hit is in the hits log for the readout; nothing is blocked
     reason = hit_reason(hits, text)
     if args.hook == "stop":
         print(json.dumps({"decision": "block", "reason": (

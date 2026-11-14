@@ -19,6 +19,3 @@ One line per `knowledge` write, newest first: time, operation, id, actor, detail
 - 2026-11-14T18:01:50Z add D-0003 by lane:example: The human's words are only what they typed
 - 2026-11-14T18:01:50Z add D-0002 by lane:example: Rules live only in knowledge/
 - 2026-11-14T18:01:50Z add D-0001 by lane:example: Workspace rules apply everywhere
-- 2026-11-14T18:00:05Z add C-context-window by lane:example: Context window
-- 2026-11-14T18:00:05Z add E-alex by lane:example: Alex Example
-- 2026-11-14T18:00:05Z add R-2026-01-01-01 by lane:example: Weekly backlog sweep

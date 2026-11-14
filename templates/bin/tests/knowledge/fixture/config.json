@@ -1,6 +1,12 @@
 {
-  "_comment": "Fixture config: the tests' human handle and lane scopes.",
+  "_comment": "Fixture config: the tests' human handle, lane scopes, and enforce mode so hook hits block.",
   "human": "alex",
-  "repo_scopes": {"backend": "be", "web": "fe"},
-  "peer_boards_as_human": ["pair"]
+  "repo_scopes": {
+    "backend": "be",
+    "web": "fe"
+  },
+  "peer_boards_as_human": [
+    "pair"
+  ],
+  "hook_mode": "enforce"
 }

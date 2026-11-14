@@ -1,16 +1,18 @@
 {
   "_comment": "Settings for bin/knowledge. Every key is optional; the values below are examples or defaults. Keys starting with _ are comments. See README.md for each key.",
-  "human": "alex",
+  "human": "__HUMAN_HANDLE__",
   "_human": "Replace with your human's lowercase handle: the from= value on their bus messages and the name in generated text.",
   "workspace_root": "..",
   "lanes_dir": ".lanes",
-  "repo_scopes": {"backend": "be", "web": "fe"},
-  "_repo_scopes": "Replace with your repo directory names and the lane scope each one's sessions get.",
+  "repo_scopes": {},
+  "_repo_scopes": "Fill in: each product repo's directory name -> the lane scope its sessions get, e.g. {\"backend\": \"be\", \"frontend\": \"fe\"}. Lane-scoped directives then apply only in that repo.",
   "scopes": null,
   "active_token_budget": 2000,
   "decision_window_days": 14,
   "peer_boards_as_human": [],
   "global_claude_md": "CLAUDE.md",
   "correction_cue_regex": null,
-  "commit_prefix": "Docs:"
+  "commit_prefix": "Docs:",
+  "hook_mode": "log",
+  "_hook_mode": "\"log\" records stop/dm_send trigger hits in .claude/knowledge-hits.log without blocking; switch to \"enforce\" only after a scheduled readout shows the triggers' false-positive rate is acceptable."
 }

@@ -301,6 +301,23 @@ class Triggers(Case):
         log = self.hits.read_text().split("\t")
         self.assertEqual((log[1], log[2], log[3]), ("stop", str(self.ws), "D-0003"))
 
+    def test_log_mode_records_the_hit_but_blocks_nothing(self):
+        cfg = json.loads((self.root / "config.json").read_text())
+        (self.root / "config.json").write_text(json.dumps({**cfg, "hook_mode": "log"}))
+        text = "Should I dispatch ABC-1 or let it bill?"
+        p = self.hook("stop", {"cwd": str(self.ws), "stop_hook_active": False, "last_assistant_message": text})
+        self.assertEqual(p.stdout, "")
+        p = self.hook("pretooluse", {"cwd": str(self.ws), "tool_name": "mcp__grayboard__dm_send",
+                                     "tool_input": {"to": "be", "body": text}})
+        self.assertEqual(p.stdout, "")
+        self.assertEqual([l.split("\t")[1] for l in self.hits.read_text().splitlines()], ["stop", "pretooluse"])
+
+    def test_hook_mode_rejects_other_values(self):
+        cfg = json.loads((self.root / "config.json").read_text())
+        (self.root / "config.json").write_text(json.dumps({**cfg, "hook_mode": "block"}))
+        p = self.k("lint", check=False)
+        self.assertIn("hook_mode must be", p.stderr)
+
     def test_stop_skips_when_stop_hook_active(self):
         p = self.hook("stop", {"cwd": str(self.ws), "stop_hook_active": True,
                                "last_assistant_message": "should I dispatch it?"})

@@ -7,8 +7,8 @@ status: stable
 scope: claude-md
 trigger: ["here's a summary of the bus"]
 repeats: 0
-sources: [{"id": "terminal:2026-01-01", "kind": "terminal", "ref": "2026-01-01"}]
-verified: [{"by": "human:alex", "at": "2026-11-14T18:01:51Z"}]
+sources: [{"id": "terminal:__SETUP_DATE__", "kind": "terminal", "ref": "__SETUP_DATE__"}]
+verified: [{"by": "human:__HUMAN_HANDLE__", "at": "2026-11-14T18:01:51Z"}]
 generated: {"by": "lane:example", "at": "2026-11-14T18:01:51Z"}
 tags: ["bus"]
 ---
