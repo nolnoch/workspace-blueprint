@@ -98,7 +98,8 @@ def main():
     pm = McpClient(a.grayboard, a.pm, a.timeout)
     try:
         for c in (lane, pm):  # bind explicitly: two processes from one cwd don't both bind BUS_IDENTITY at start
-            print(f"{c.handle}: {json.dumps(c.tool('bind', {'name': c.handle, 'create': True}))[:160]}")
+            # "already bound" is expected: the server may bind BUS_IDENTITY itself at start.
+            print(f"{c.handle} bind (\"already bound\" is fine): {json.dumps(c.tool('bind', {'name': c.handle, 'create': True}))[:160]}")
         sent = pm.tool("dm_send", {"to": a.lane, "body": f"dispatch {token}: reply with ack"})
         print(f"pm -> {a.lane}: {json.dumps(sent)[:200]}")
         deadline = time.monotonic() + a.timeout

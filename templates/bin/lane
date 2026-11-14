@@ -55,9 +55,10 @@ lane_dir() { printf '%s\n' "$WS/.lanes/$1/$2"; }
 check_name() { [[ $2 =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$1: NAME must be lowercase letters, digits and dashes"; }
 handle_of() { local short=$1 name=$2; if [[ $name == "$short" || $name == "$short"-* ]]; then printf '%s\n' "$name"; else printf '%s-%s\n' "$short" "$name"; fi; }
 # Panes carry @lane=NAME and @lane_ws=$WS: a tmux server is shared across workspaces, so every lookup filters on both.
+# Fields are split on '|', not a tab: outside a UTF-8 locale tmux prints a tab in -F output as '_'.
 pane_of() {
-  tmux list-panes -a -F '#{pane_id}	#{@lane}	#{@lane_ws}' 2>/dev/null \
-    | awk -F'\t' -v n="$1" -v ws="$WS" '$2 == n && $3 == ws {print $1; exit}'
+  tmux list-panes -a -F '#{pane_id}|#{@lane}|#{@lane_ws}' 2>/dev/null \
+    | awk -F'|' -v n="$1" -v ws="$WS" '$2 == n && $3 == ws {print $1; exit}'
 }
 
 default_base() {
@@ -89,14 +90,16 @@ link_untracked() {
 # A new lane gets .claude/HANDOFF.md seeded from $WS/HANDOFF.md.template, and HANDOFF*.md excluded in the repo's
 # shared info/exclude (worktrees share the common git dir), so the handoff never shows as untracked.
 seed_handoff() {
-  local dir=$1 tmpl=$WS/HANDOFF.md.template exclude
+  local dir=$1 name=$2 short=$3 handle=$4 tmpl=$WS/HANDOFF.md.template exclude
   exclude="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
   mkdir -p "$(dirname "$exclude")"
   grep -qxF '.claude/HANDOFF*.md' "$exclude" 2>/dev/null || printf '%s\n' '.claude/HANDOFF*.md' >> "$exclude"
   [[ -e $dir/.claude/HANDOFF.md ]] && return
   [[ -f $tmpl ]] || { warn "no $tmpl; $dir has no .claude/HANDOFF.md yet"; return 0; }
   mkdir -p "$dir/.claude"
-  cp "$tmpl" "$dir/.claude/HANDOFF.md"
+  # Names are [a-z0-9-] (check_name, handle_of), so they are safe in a sed replacement.
+  sed -e "s/<lane>/$name/g" -e "s/<scope>/$short/g" -e "s/<handle>/$handle/g" -e "s/<pm-handle>/$PM_HANDLE/g" \
+    -e "s/<date>/$(date -u +%F)/g" "$tmpl" > "$dir/.claude/HANDOFF.md"
 }
 
 ensure_worktree() {
@@ -142,7 +145,7 @@ cmd_up() {
   local dir; dir=$(lane_dir "$dirname" "$name")
   ensure_worktree "$root" "$dir" "$name" "$base" "$detach"
   link_untracked "$root" "$dir"
-  seed_handoff "$dir"
+  seed_handoff "$dir" "$name" "$short" "$handle"
 
   local -a cmd=(env "BUS_IDENTITY=$handle")
   [[ -n $cfg ]] && cmd+=("CLAUDE_CONFIG_DIR=$cfg")
@@ -212,8 +215,8 @@ cmd_down() {
 }
 
 cmd_ls() {
-  tmux list-panes -a -F '#{@lane}	#{pane_id}	#{pane_current_command}	#{pane_current_path}	#{@lane_ws}' 2>/dev/null \
-    | awk -F'\t' -v ws="$WS" '$1 != "" && $5 == ws {print $1 "\t" $2 "\t" $3 "\t" $4}' || true
+  tmux list-panes -a -F '#{@lane}|#{pane_id}|#{pane_current_command}|#{@lane_ws}|#{pane_current_path}' 2>/dev/null \
+    | awk -F'|' -v ws="$WS" '$1 != "" && $4 == ws {path = $0; sub(/^([^|]*\|){4}/, "", path); print $1 "\t" $2 "\t" $3 "\t" path}' || true
 }
 
 case ${1:-} in
