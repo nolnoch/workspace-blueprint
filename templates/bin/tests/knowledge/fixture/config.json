@@ -1,0 +1,6 @@
+{
+  "_comment": "Fixture config: the tests' human handle and lane scopes.",
+  "human": "alex",
+  "repo_scopes": {"backend": "be", "web": "fe"},
+  "peer_boards_as_human": ["pair"]
+}

@@ -1,0 +1,1 @@
+{ "name": "context-watch", "version": "0.2.0", "description": "Tells the main loop to wrap and fresh_start past ~200K context, and to rewrite a stale HANDOFF before then", "types": "./types/index.d.ts" }

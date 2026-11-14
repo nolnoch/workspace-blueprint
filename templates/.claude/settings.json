@@ -1,0 +1,19 @@
+{
+  "autoMemoryEnabled": false,
+  "permissions": {
+    "allow": []
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__WORKSPACE_ROOT__/bin/knowledge check --hook session-start || echo 'FAILED: knowledge check --hook session-start. This PM session has not loaded its rules: read __WORKSPACE_ROOT__/knowledge/ACTIVE-pm.md now and tell the workspace lane.'",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

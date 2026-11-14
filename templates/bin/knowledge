@@ -1,0 +1,1558 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""knowledge: write, index and lint a workspace's knowledge bundle (the `knowledge/` directory beside `bin/`).
+
+The bundle is OKF v0.2 Markdown: one record per file, front matter then prose. Four record kinds live in four
+directories: directives (rules with rationale, trigger and source), decisions (dated rulings with provenance),
+entities (people, companies, lanes, services) and concepts. Every index.md and ACTIVE.md is generated from the
+records' front matter. ACTIVE.md (scope all-lanes, imported by the workspace CLAUDE.md) and ACTIVE-pm.md (scope pm,
+printed for the PM session by `check --hook session-start`) are the always-loaded summaries; together they have one
+hard token budget (config `active_token_budget`, default 2000).
+
+Scopes: all-lanes (default), pm, claude-md, and per-lane scopes (config `repo_scopes`). A claude-md record backs a
+line of the workspace CLAUDE.md (or of config `global_claude_md`), which every lane loads anyway, so it never appears
+in an ACTIVE file; lint fails unless each stable claude-md directive is cited as [D-xxxx] in exactly one of them
+(--claude-md PATH replaces the workspace file).
+
+Company-specific settings live in `config.json` inside the bundle and are read at startup; every key has a default
+(see DEFAULT_CONFIG), so the file is optional. Keys starting with `_` are comments.
+
+Front matter is one `key: value` line per key. A value is a plain scalar (letters, digits, `_.-`) or JSON, which
+is YAML flow syntax, so any YAML reader parses it and this stdlib-only script parses and writes it exactly. The
+CLI is the only writer; lint fails a record that isn't in that form.
+
+Nothing is ever deleted: `deprecate` and `supersede` set `status: deprecated` and git history is the archive.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# $KNOWLEDGE_ROOT points the CLI at another bundle (tests, hooks); otherwise the bundle is `knowledge/` beside the
+# directory holding this script (bin/knowledge -> ../knowledge), resolved through symlinks so a PATH link works.
+DEFAULT_ROOT = Path(os.environ.get("KNOWLEDGE_ROOT") or Path(__file__).resolve().parents[1] / "knowledge")
+OKF_VERSION = "0.2"
+CONFIG_NAME = "config.json"
+
+ACTIVE_NAME = "ACTIVE.md"
+# Generated always-loaded files and the scopes each holds. ACTIVE.md is imported by the workspace CLAUDE.md, which
+# every lane under the workspace loads, so it holds all-lanes only; the PM lane also loads ACTIVE-pm.md, which
+# `check --hook session-start` prints when session_scopes says the session is the PM.
+ACTIVE_PM_NAME = "ACTIVE-pm.md"
+ACTIVE_FILES = {ACTIVE_NAME: ("all-lanes",), ACTIVE_PM_NAME: ("pm",)}
+CHARS_PER_TOKEN = 4  # estimate; the token budgets are stated in these units
+# scope claude-md: the record backs a line of a CLAUDE.md every lane already loads, so it is never listed in an ACTIVE
+# file (that would store the rule twice); lint requires each to be cited in exactly one.
+CLAUDE_MD_SCOPE = "claude-md"
+CLAUDE_MD_CITE_RE = re.compile(r"\[(D-\d{4})\]")
+
+KIND_DIRS = {"directive": "directives", "decision": "decisions", "entity": "entities", "concept": "concepts"}
+ENTITY_CATEGORIES = ("people", "companies", "lanes", "services")
+SECTIONS = {"directive": ("Rule", "Why", "Apply when"), "decision": ("Ruling", "Context", "Effect")}
+SOURCED_KINDS = ("directive", "decision")
+STATUSES = ("draft", "stable", "deprecated")
+
+ID_PATTERNS = {
+    "directive": re.compile(r"^D-(\d{4})$"),
+    "decision": re.compile(r"^R-(\d{4}-\d{2}-\d{2})-(\d{2})$"),
+    "entity": re.compile(r"^E-([a-z0-9][a-z0-9-]*)$"),
+    "concept": re.compile(r"^C-([a-z0-9][a-z0-9-]*)$"),
+}
+# Provenance kinds: gb = a message or post id on the agent bus (grayboard), jira = a ticket key with an optional
+# comment id, commit = a git sha, transcript = a Claude Code session id, terminal = the date the human typed it.
+SOURCE_REF_PATTERNS = {
+    "gb": re.compile(r"^\d+$"),
+    "jira": re.compile(r"^[A-Z][A-Z0-9]+-\d+(#c\d+)?$"),
+    "commit": re.compile(r"^[0-9a-f]{7,40}$"),
+    "transcript": re.compile(r"^[0-9a-f][0-9a-f-]{7,}(@\S+)?$"),
+    "terminal": re.compile(r"^\d{4}-\d{2}-\d{2}(@[0-9a-f][0-9a-f-]{7,})?$"),
+}
+SOURCE_HELP = ("gb:<id>, jira:<KEY>[#c<id>], commit:<sha>, transcript:<session>[@<time>] "
+               "or terminal:<date>[@<session>]")
+ACTOR_RE = re.compile(r"^(lane|human):[a-z0-9][a-z0-9-]*$")
+SCOPE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+KEY_ORDER = (
+    "type", "id", "title", "description", "status", "decided_at", "stale_after", "scope", "trigger", "trigger_unless", "repeats",
+    "supersedes", "superseded_by", "deprecation", "sources", "verified", "generated", "tags", "resource",
+)
+REQUIRED_KEYS = ("type", "id", "title", "description", "status", "generated")
+PLAIN_SCALAR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+YAML_WORDS = {"true", "false", "yes", "no", "on", "off", "null", "y", "n"}
+FM_LINE_RE = re.compile(r"^([a-z_][a-z0-9_]*): (.+)$")
+LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+TRIGGERS_NAME = ".triggers.tsv"
+TRIGGERS_HEADER = "# GENERATED by `knowledge index`; never edit by hand. Columns: id, scope, regex, unless (regex or empty), rule."
+RECALL_DIR = ".recall"
+RECALL_MANIFEST = "manifest.json"
+RECALL_LOCK = ".lock"
+RECALL_TOKEN_CAP = 3000
+# Phrasing that reads as the human repeating a correction; tuned against real prompts. Config
+# `correction_cue_regex` replaces it (it is matched against the lowercased prompt).
+CORRECTION_CUE_DEFAULT = (
+    r"\b(?:this is|that'?s|that is|it'?s|it is)(?: (?:now|already|at least))* the (?:second|third|3rd|fourth) time\b"
+    r"|(?<!is this the )\b(?:second|third|3rd|fourth) time (?:(?:i|you|we)(?:'ve| have|'m| am)|now)\b"
+    r"|\bfor the (?:third|3rd|fourth) time\b|\b(?:\w+|\d+) times now\b|\bonce again,"
+    r"|\bi(?:'ve| have)? (?:already )?told you\b|\bi(?:'ve| have)? said\b[^.?!\n]{0,30}\b(?:twice|\w+ times)\b"
+    r"|\bi already asked you\b|\bi asked you (?:(?:not )?to|twice|already|again)\b|\bas i (?:said|told you)\b"
+    r"|\bstop (?:proposing|suggesting|asking)\b|\bhow many times (?:do|did|have|must|am) i\b"
+    r"|\bhow many times (?:are|must) you\b|\bi said (?:to|not|that|we|you)\b")
+# The opening tag grayboard wraps a delivered message in. Only this tag says who sent it; the body is the sender's text.
+CHANNEL_TAG_RE = re.compile(r"<channel\b([^>]*)>")
+CHANNEL_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+DM_TOOL = "mcp__grayboard__dm_send"  # the bus's send tool, whose `body` the pretooluse hook checks
+NEGATION_RE = re.compile(r"\b(no|not|never|without|don'?t|doesn'?t|isn'?t|won'?t|can'?t|avoid|instead of)\b")
+NEGATION_WINDOW = 40  # chars before a trigger match, same line
+# Quoting a phrase isn't using it: a match inside a "...", “...” or `...` span on its line doesn't fire.
+QUOTE_SPAN_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”|`[^`\n]*`')
+ACTIVE_HEADER_RE = re.compile(r"^<!-- GENERATED by `knowledge index`; never edit by hand\. sha256:([0-9a-f]{16}) -->$")
+
+
+# ---------------------------------------------------------------- config
+
+# Every config.json key, with its default. Paths are relative to the bundle directory (workspace_root) or to the
+# workspace root (global_claude_md); `~` expands.
+DEFAULT_CONFIG: dict = {
+    "human": "human",              # the human's handle: bus `from=` value and the name in help and generated text
+    "workspace_root": "..",        # the workspace the bundle serves (default: the bundle directory's parent)
+    "lanes_dir": ".lanes",         # lanes live at <workspace_root>/<lanes_dir>/<repo>/<lane>
+    "repo_scopes": {},             # repo directory name -> lane scope, e.g. {"backend": "be"}
+    "scopes": None,                # help text listing the scopes (default: built from repo_scopes)
+    "active_token_budget": 2000,   # shared budget of ACTIVE.md + ACTIVE-pm.md, in chars/4 tokens
+    "decision_window_days": 14,    # a decision stays in ACTIVE.md this long after decided_at
+    "peer_boards_as_human": [],    # bus boards where a peer posts with the human's from= and human="true"
+    "global_claude_md": "CLAUDE.md",  # a second CLAUDE.md (from workspace_root) whose [D-xxxx] cites count
+    "correction_cue_regex": None,  # replaces CORRECTION_CUE_DEFAULT
+    "commit_prefix": "Docs:",      # `knowledge commit` subject prefix; "" for none
+}
+CONFIG_TYPES = {"human": str, "workspace_root": str, "lanes_dir": str, "repo_scopes": dict, "scopes": (str, type(None)),
+                "active_token_budget": int, "decision_window_days": int, "peer_boards_as_human": list,
+                "global_claude_md": str, "correction_cue_regex": (str, type(None)), "commit_prefix": str}
+
+
+@dataclass
+class Config:
+    human: str
+    workspace_root: Path
+    lanes_dir: str
+    repo_scopes: dict[str, str]
+    scopes_doc: str
+    active_token_budget: int
+    decision_window_days: int
+    peer_boards_as_human: tuple[str, ...]
+    global_claude_md: Path
+    correction_cue: re.Pattern
+    commit_prefix: str
+
+    @classmethod
+    def load(cls, root: Path) -> "Config":
+        path = root / CONFIG_NAME
+        raw: dict = {}
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text())
+            except json.JSONDecodeError as e:
+                raise KnowledgeError(f"{path}: not valid JSON: {e}") from None
+            if not isinstance(raw, dict):
+                raise KnowledgeError(f"{path}: must hold a JSON object")
+        unknown = sorted(k for k in raw if k not in DEFAULT_CONFIG and not k.startswith("_"))
+        if unknown:
+            raise KnowledgeError(f"{path}: unknown key(s) {', '.join(unknown)}; known: {', '.join(DEFAULT_CONFIG)}")
+        c = {**DEFAULT_CONFIG, **{k: v for k, v in raw.items() if not k.startswith("_")}}
+        for k, t in CONFIG_TYPES.items():
+            if not isinstance(c[k], t) or (t is int and isinstance(c[k], bool)):
+                raise KnowledgeError(f"{path}: {k} has the wrong type ({type(c[k]).__name__})")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", c["human"]):
+            raise KnowledgeError(f"{path}: human {c['human']!r} must be a lowercase handle")
+        for repo, scope in c["repo_scopes"].items():
+            if not isinstance(scope, str) or not SCOPE_RE.match(scope):
+                raise KnowledgeError(f"{path}: repo_scopes[{repo!r}] = {scope!r} must be one lowercase scope")
+        if not all(isinstance(b, str) for b in c["peer_boards_as_human"]):
+            raise KnowledgeError(f"{path}: peer_boards_as_human must be a list of board names")
+        try:
+            cue = re.compile(c["correction_cue_regex"] or CORRECTION_CUE_DEFAULT)
+        except re.error as e:
+            raise KnowledgeError(f"{path}: correction_cue_regex doesn't compile: {e}") from None
+        ws = Path(os.path.expanduser(c["workspace_root"]))
+        ws = (ws if ws.is_absolute() else root / ws).resolve()
+        lane_scopes = ", ".join(sorted(set(c["repo_scopes"].values()))) or "none configured"
+        scopes_doc = c["scopes"] or ("all-lanes (default), pm, claude-md (backs a CLAUDE.md line; never in ACTIVE), "
+                                     f"and lane scopes from repo_scopes ({lane_scopes})")
+        return cls(human=c["human"], workspace_root=ws, lanes_dir=c["lanes_dir"], repo_scopes=dict(c["repo_scopes"]),
+                   scopes_doc=scopes_doc, active_token_budget=c["active_token_budget"],
+                   decision_window_days=c["decision_window_days"],
+                   peer_boards_as_human=tuple(c["peer_boards_as_human"]),
+                   global_claude_md=ws / os.path.expanduser(c["global_claude_md"]), correction_cue=cue,
+                   commit_prefix=c["commit_prefix"].strip())
+
+    def kind_blurbs(self) -> dict[str, str]:
+        return {
+            "directive": f"rules {self.human} set, each with its rationale, trigger and source",
+            "decision": "dated rulings with the bus message, ticket comment, commit or transcript they came from",
+            "entity": "people, companies, lanes and services, with a date per fact",
+            "concept": "domain concepts",
+        }
+
+
+CFG: Config  # set by main() from the bundle's config.json before any command runs
+
+
+class KnowledgeError(Exception):
+    """A refused operation; the CLI prints it and exits 2."""
+
+
+# ---------------------------------------------------------------- front matter
+
+def dump_value(value) -> str:
+    if isinstance(value, str) and PLAIN_SCALAR_RE.match(value) and value.lower() not in YAML_WORDS:
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def parse_value(raw: str):
+    if raw[0] in '"[{' or raw in ("true", "false", "null") or re.fullmatch(r"-?\d+", raw):
+        return json.loads(raw)
+    if not PLAIN_SCALAR_RE.match(raw) or raw.lower() in YAML_WORDS:
+        raise ValueError(f"value {raw!r} is neither a plain scalar nor JSON")
+    return raw
+
+
+def split_front_matter(text: str) -> tuple[dict, str]:
+    if not text.startswith("---\n"):
+        raise ValueError("no front matter (the file must start with ---)")
+    end = text.find("\n---\n", 3)
+    if end < 0:
+        raise ValueError("front matter is not closed with ---")
+    fm: dict = {}
+    for line in text[4:end].split("\n"):
+        m = FM_LINE_RE.match(line)
+        if not m:
+            raise ValueError(f"front matter line {line!r} is not `key: value`")
+        if m.group(1) in fm:
+            raise ValueError(f"front matter key {m.group(1)!r} appears twice")
+        try:
+            fm[m.group(1)] = parse_value(m.group(2))
+        except (ValueError, json.JSONDecodeError) as e:
+            raise ValueError(f"front matter key {m.group(1)!r}: {e}") from None
+    return fm, text[end + 5:]
+
+
+def render_record(fm: dict, body: str) -> str:
+    keys = [k for k in KEY_ORDER if k in fm] + [k for k in fm if k not in KEY_ORDER]
+    lines = [f"{k}: {dump_value(fm[k])}" for k in keys]
+    return "---\n" + "\n".join(lines) + "\n---\n" + body
+
+
+# ---------------------------------------------------------------- records and bundle
+
+@dataclass
+class Record:
+    path: Path
+    fm: dict
+    body: str
+
+    @property
+    def id(self) -> str:
+        return self.fm.get("id", "")
+
+    @property
+    def kind(self) -> str:
+        return self.fm.get("type", "")
+
+    def text(self) -> str:
+        return render_record(self.fm, self.body)
+
+
+@dataclass
+class Bundle:
+    root: Path
+    records: list[Record] = field(default_factory=list)
+    load_errors: list[str] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, root: Path) -> "Bundle":
+        if not root.is_dir():
+            raise KnowledgeError(f"no bundle at {root}")
+        b = cls(root)
+        for kind, d in KIND_DIRS.items():
+            for p in sorted((root / d).rglob("*.md")):
+                if p.name == "index.md":
+                    continue
+                try:
+                    fm, body = split_front_matter(p.read_text())
+                except ValueError as e:
+                    b.load_errors.append(f"{b.rel(p)}: {e}")
+                    continue
+                b.records.append(Record(p, fm, body))
+        return b
+
+    def rel(self, p: Path) -> str:
+        return str(p.relative_to(self.root))
+
+    def by_id(self) -> dict[str, Record]:
+        return {r.id: r for r in self.records}
+
+    def get(self, rid: str) -> Record:
+        r = self.by_id().get(rid)
+        if r is None:
+            raise KnowledgeError(f"no record with id {rid}")
+        return r
+
+
+def now_utc() -> str:
+    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def today() -> dt.date:
+    return dt.datetime.now(dt.UTC).date()
+
+
+def parse_day(value: str, what: str) -> dt.date:
+    try:
+        if len(value) > 10:
+            return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+        return dt.date.fromisoformat(value)
+    except ValueError:
+        raise KnowledgeError(f"{what} {value!r} is not an ISO date or datetime") from None
+
+
+def slugify(title: str) -> str:
+    words = re.sub(r"[^a-z0-9]+", " ", title.lower()).split()
+    slug = ""
+    for w in words:
+        if len(slug) + len(w) + 1 > 48:
+            break
+        slug = f"{slug}-{w}" if slug else w
+    if not slug:
+        raise KnowledgeError(f"title {title!r} gives an empty slug; pass --slug")
+    return slug
+
+
+def parse_source(spec: str) -> dict:
+    kind, sep, ref = spec.partition(":")
+    pat = SOURCE_REF_PATTERNS.get(kind)
+    if not sep or pat is None:
+        raise KnowledgeError(f"source {spec!r}: expected KIND:REF with KIND one of {', '.join(SOURCE_REF_PATTERNS)}")
+    if not pat.match(ref):
+        raise KnowledgeError(f"source {spec!r}: {kind} ref doesn't match {pat.pattern}")
+    return {"id": f"{kind}:{ref}", "kind": kind, "ref": ref}
+
+
+def check_actor(actor: str | None) -> str:
+    actor = actor or os.environ.get("KNOWLEDGE_ACTOR")
+    if not actor:
+        raise KnowledgeError("no actor: pass --by lane:<handle> (or set KNOWLEDGE_ACTOR)")
+    if not ACTOR_RE.match(actor):
+        raise KnowledgeError(f"actor {actor!r} must look like lane:<handle> or human:<name>")
+    return actor
+
+
+def check_triggers(triggers: list[str]) -> list[str]:
+    for t in triggers:
+        if t != t.lower():
+            raise KnowledgeError(f"trigger {t!r} must be lowercase (the hook matches lowercased text)")
+        try:
+            re.compile(t)
+        except re.error as e:
+            raise KnowledgeError(f"trigger {t!r} is not a valid regex: {e}") from None
+    return triggers
+
+
+def one_line(value: str, what: str) -> str:
+    value = value.strip()
+    if not value or "\n" in value:
+        raise KnowledgeError(f"{what} must be one non-empty line")
+    return value
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def append_log(root: Path, actor: str, op: str, rid: str, detail: str) -> None:
+    """log.md is newest first: one line per CLI write, under its header."""
+    path = root / "log.md"
+    header = "# Change log\n\nOne line per `knowledge` write, newest first: time, operation, id, actor, detail.\n\n"
+    entries = path.read_text()[len(header):] if path.exists() else ""
+    write_atomic(path, header + f"- {now_utc()} {op} {rid} by {actor}: {detail}\n" + entries)
+
+
+# ---------------------------------------------------------------- generated files
+
+def is_active(r: Record, scopes: tuple[str, ...], day: dt.date) -> bool:
+    fm = r.fm
+    scope = fm.get("scope", "all-lanes")
+    if fm.get("status") != "stable" or scope == CLAUDE_MD_SCOPE or scope not in scopes:
+        return False
+    try:  # a malformed date is lint's to report; it just keeps the record out of ACTIVE.md
+        stale = parse_day(str(fm["stale_after"]), "stale_after") if fm.get("stale_after") else None
+        decided = parse_day(str(fm["decided_at"]), "decided_at") if r.kind == "decision" else None
+    except (KnowledgeError, KeyError):
+        return False
+    if stale and day > stale:
+        return False
+    if r.kind == "directive":
+        return True
+    if r.kind == "decision":
+        return day - decided <= dt.timedelta(days=CFG.decision_window_days) or stale is not None
+    return False
+
+
+def short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def render_active(b: Bundle, day: dt.date, name: str) -> str:
+    scopes = ACTIVE_FILES[name]
+    active = [r for r in b.records if is_active(r, scopes, day)]
+    directives = sorted((r for r in active if r.kind == "directive"), key=lambda r: r.id)
+    decisions = sorted((r for r in active if r.kind == "decision"), key=lambda r: r.id, reverse=True)
+    lines = [f"# Active knowledge (scope: {' + '.join(scopes)})", "", "## Directives", ""]
+    lines += [f"- {r.id} {r.fm.get('description', '')}" for r in directives] or ["- none"]
+    lines += ["", f"## Decisions (last {CFG.decision_window_days} days, or inside their stale_after window)", ""]
+    lines += [f"- {r.id} ({str(r.fm['decided_at'])[:10]}) {r.fm.get('description', '')}" for r in decisions] or ["- none"]
+    if name != ACTIVE_NAME:
+        lines += ["", f"Lookup and write commands: see `knowledge/{ACTIVE_NAME}`. Generated by `knowledge index`; "
+                      "never edit it by hand."]
+    else:
+        lines += [
+            "", "## Lookup", "",
+            "- Full text: `knowledge/directives/<id>-*.md`, `knowledge/decisions/<id>-*.md`, "
+            "`knowledge/entities/<category>/<slug>.md`, `knowledge/concepts/<slug>.md` (slug = id without E-/C-).",
+            "- Every record of a kind, deprecated ones included: `knowledge/<directives|decisions|entities|concepts>/index.md`.",
+            "- Search: `knowledge recall \"<terms>\" [--kind ...] [--since DATE]` (records, then transcripts).",
+            "- Write: `knowledge add|supersede|deprecate|bump`, then `knowledge commit -m '<what>'`.",
+            "- This file is generated by `knowledge index`; never edit it by hand.",
+        ]
+    body = "\n".join(lines) + "\n"
+    return f"<!-- GENERATED by `knowledge index`; never edit by hand. sha256:{short_hash(body)} -->\n" + body
+
+
+def render_kind_index(b: Bundle, kind: str) -> str:
+    d = b.root / KIND_DIRS[kind]
+    recs = sorted((r for r in b.records if r.kind == kind and r.path.is_relative_to(d)), key=lambda r: r.id)
+    lines = [f"# {KIND_DIRS[kind].capitalize()}", "", f"Generated by `knowledge index`: {CFG.kind_blurbs()[kind]}.", ""]
+    for r in recs:
+        status = r.fm.get("status")
+        mark = "" if status == "stable" else f" **{status}**"
+        if r.fm.get("superseded_by"):
+            mark += f" (superseded by {r.fm['superseded_by']})"
+        lines.append(f"- [{r.id}]({r.path.relative_to(d)}){mark} — {r.fm.get('description', '')}")
+    if not recs:
+        lines.append("- none yet")
+    return "\n".join(lines) + "\n"
+
+
+def render_root_index(b: Bundle) -> str:
+    lines = ["---", f'okf_version: "{OKF_VERSION}"', "---", "# Knowledge bundle", "",
+             "Generated by `knowledge index`. Contract: [README.md](README.md). Change log: `log.md`.", ""]
+    for kind, d in KIND_DIRS.items():
+        n = sum(1 for r in b.records if r.kind == kind)
+        lines.append(f"- [{d}/]({d}/index.md) — {CFG.kind_blurbs()[kind]} ({n} records)")
+    return "\n".join(lines) + "\n"
+
+
+def rule_text(r: Record, limit: int = 400) -> str:
+    """The directive's Rule section as one line (falls back to its description), capped for a hook reason."""
+    m = re.search(r"^## Rule\n(.*?)(?=^## |\Z)", r.body, re.S | re.M)
+    text = " ".join((m.group(1) if m else "").split()) or str(r.fm.get("description", ""))
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def render_triggers(b: Bundle) -> str:
+    """One row per (stable directive, trigger): id, scope, regex, rule. The hooks read this, not the records."""
+    rows = [TRIGGERS_HEADER]
+    for r in sorted(b.records, key=lambda r: r.id):
+        if r.kind != "directive" or r.fm.get("status") != "stable":
+            continue
+        unless = "|".join(f"(?:{u})" for u in r.fm.get("trigger_unless") or [])
+        for t in r.fm.get("trigger") or []:
+            rows.append("\t".join((r.id, str(r.fm.get("scope", "all-lanes")), t, unless, rule_text(r))))
+    return "\n".join(rows) + "\n"
+
+
+def generated_files(b: Bundle, day: dt.date) -> dict[Path, str]:
+    out = {b.root / "index.md": render_root_index(b), b.root / TRIGGERS_NAME: render_triggers(b)}
+    out.update({b.root / name: render_active(b, day, name) for name in ACTIVE_FILES})
+    for kind, d in KIND_DIRS.items():
+        out[b.root / d / "index.md"] = render_kind_index(b, kind)
+    return out
+
+
+def regenerate(root: Path) -> list[str]:
+    """Rewrite every index.md and ACTIVE file; returns warnings (ACTIVE files over budget) for the caller to print."""
+    b = Bundle.load(root)
+    for path, text in generated_files(b, today()).items():
+        if not path.exists() or path.read_text() != text:
+            write_atomic(path, text)
+    return active_budget_errors(root)
+
+
+def active_budget_errors(root: Path) -> list[str]:
+    """The PM lane loads every ACTIVE file, so their combined size is held to the one budget."""
+    paths = [root / name for name in ACTIVE_FILES if (root / name).exists()]
+    tokens = sum(len(p.read_text()) for p in paths) / CHARS_PER_TOKEN
+    if tokens > CFG.active_token_budget:
+        names = " + ".join(p.name for p in paths)
+        return [f"{names}: ~{tokens:.0f} tokens (chars/{CHARS_PER_TOKEN}) is over the {CFG.active_token_budget}-token "
+                "budget; deprecate, supersede or shorten descriptions"]
+    return []
+
+
+def claude_md_errors(b: Bundle, claude_mds: list[Path]) -> list[str]:
+    """Every stable claude-md directive is cited as [D-xxxx] in exactly one CLAUDE.md, and every citation resolves."""
+    backed = {r.id for r in b.records if r.kind == "directive" and r.fm.get("scope") == CLAUDE_MD_SCOPE
+              and r.fm.get("status") == "stable"}
+    present = [p for p in claude_mds if p.exists()]
+    if not present:
+        return [f"{claude_mds[0]}: missing, but {len(backed)} claude-md directive(s) must be cited in it"] if backed else []
+    ids = b.by_id()
+    errs: list[str] = []
+    cited_in: dict[str, Path] = {}
+    for path in present:
+        cited = set(CLAUDE_MD_CITE_RE.findall(path.read_text()))
+        for rid in sorted(cited):
+            if rid in cited_in:
+                errs.append(f"{path}: cites [{rid}], which {cited_in[rid]} cites too; a rule lives in one CLAUDE.md")
+            cited_in.setdefault(rid, path)
+        for rid in sorted(cited - backed):
+            r = ids.get(rid)
+            if r is None:
+                errs.append(f"{path}: cites [{rid}], which doesn't exist")
+            else:
+                errs.append(f"{path}: cites [{rid}], which is {r.fm.get('status')} with scope "
+                            f"{r.fm.get('scope', 'all-lanes')}, not a stable {CLAUDE_MD_SCOPE} directive")
+    names = " or ".join(str(p) for p in present)
+    errs += [f"{b.rel(ids[rid].path)}: scope {CLAUDE_MD_SCOPE} but {names} doesn't cite [{rid}]"
+             for rid in sorted(backed - set(cited_in))]
+    return errs
+
+
+# ---------------------------------------------------------------- lint
+
+def validate_record(b: Bundle, r: Record, ids: dict[str, Record], day: dt.date) -> list[str]:
+    where = b.rel(r.path)
+    fm, errs = r.fm, []
+    for k in REQUIRED_KEYS:
+        if k not in fm:
+            errs.append(f"{where}: missing required key {k!r}")
+    kind = r.kind
+    if kind not in KIND_DIRS:
+        return errs + [f"{where}: type {kind!r} is not one of {', '.join(KIND_DIRS)}"]
+    kdir = b.root / KIND_DIRS[kind]
+    if not r.path.is_relative_to(kdir):
+        errs.append(f"{where}: a {kind} must live under {KIND_DIRS[kind]}/")
+    m = ID_PATTERNS[kind].match(r.id)
+    if not m:
+        errs.append(f"{where}: id {r.id!r} doesn't match {ID_PATTERNS[kind].pattern}")
+    elif kind in ("directive", "decision") and not r.path.name.startswith(r.id + "-"):
+        errs.append(f"{where}: file name must start with its id {r.id}-")
+    elif kind in ("entity", "concept") and r.path.stem != m.group(1):
+        errs.append(f"{where}: file name must be {m.group(1)}.md for id {r.id}")
+    if kind == "entity" and r.path.parent.name not in ENTITY_CATEGORIES:
+        errs.append(f"{where}: an entity must live in entities/<{'|'.join(ENTITY_CATEGORIES)}>/")
+    for k in ("title", "description"):
+        if k in fm and (not isinstance(fm[k], str) or not fm[k].strip() or "\n" in fm[k]):
+            errs.append(f"{where}: {k} must be one non-empty line")
+    status = fm.get("status")
+    if status not in STATUSES:
+        errs.append(f"{where}: status {status!r} is not one of {', '.join(STATUSES)}")
+    gen = fm.get("generated")
+    if "generated" in fm and not (isinstance(gen, dict) and isinstance(gen.get("by"), str) and gen.get("at")):
+        errs.append(f"{where}: generated must be {{by, at}}")
+    if kind in SOURCED_KINDS:
+        srcs = fm.get("sources")
+        if not srcs:
+            errs.append(f"{where}: a {kind} needs at least one source (gb, jira, commit, transcript or terminal)")
+        else:
+            for s in srcs:
+                try:
+                    if not isinstance(s, dict) or parse_source(f"{s.get('kind')}:{s.get('ref')}")["id"] != s.get("id"):
+                        raise KnowledgeError(f"source {s!r} must be {{id: KIND:REF, kind, ref}}")
+                except KnowledgeError as e:
+                    errs.append(f"{where}: {e}")
+        for heading in SECTIONS[kind]:
+            if not re.search(rf"^## {re.escape(heading)}\s*$", r.body, re.M):
+                errs.append(f"{where}: body has no '## {heading}' section")
+    if kind == "directive":
+        trig = fm.get("trigger")
+        if not trig or not isinstance(trig, list):
+            errs.append(f"{where}: a directive needs a non-empty trigger list")
+        else:
+            try:
+                check_triggers(trig)
+            except KnowledgeError as e:
+                errs.append(f"{where}: {e}")
+        unless = fm.get("trigger_unless")
+        if unless is not None:
+            if not unless or not isinstance(unless, list):
+                errs.append(f"{where}: trigger_unless, when present, is a non-empty list")
+            else:
+                try:
+                    check_triggers(unless)
+                    # the hooks compile the entries joined (render_triggers), where an inline global flag fails
+                    re.compile("|".join(f"(?:{u})" for u in unless))
+                except KnowledgeError as e:
+                    errs.append(f"{where}: trigger_unless: {e}")
+                except re.error as e:
+                    errs.append(f"{where}: trigger_unless doesn't compile joined: {e}")
+        if not isinstance(fm.get("repeats"), int):
+            errs.append(f"{where}: a directive needs an integer repeats")
+    for k in ("decided_at", "stale_after"):
+        if k in fm:
+            try:
+                parse_day(str(fm[k]), k)
+            except KnowledgeError as e:
+                errs.append(f"{where}: {e}")
+    if kind == "decision" and "decided_at" not in fm:
+        errs.append(f"{where}: a decision needs decided_at")
+    if fm.get("stale_after") and status == "stable":
+        try:
+            if day > parse_day(str(fm["stale_after"]), "stale_after"):
+                errs.append(f"{where}: stale_after {fm['stale_after']} has passed but status is still stable; "
+                            "re-verify it (new stale_after) or deprecate it")
+        except KnowledgeError:
+            pass  # reported above
+    if "scope" in fm and not (isinstance(fm["scope"], str) and SCOPE_RE.match(fm["scope"])):
+        errs.append(f"{where}: scope {fm['scope']!r} must be one lowercase lane scope")
+    # supersession links: both ends exist, agree, and the old end is deprecated
+    sb = fm.get("superseded_by")
+    if sb is not None:
+        new = ids.get(sb)
+        if new is None:
+            errs.append(f"{where}: superseded_by {sb} is a dangling id")
+        elif r.id not in (new.fm.get("supersedes") or []):
+            errs.append(f"{where}: superseded_by {sb}, but {sb} doesn't list {r.id} in supersedes")
+        if status != "deprecated":
+            errs.append(f"{where}: superseded_by is set but status is {status}, not deprecated")
+    for old_id in fm.get("supersedes") or []:
+        old = ids.get(old_id)
+        if old is None:
+            errs.append(f"{where}: supersedes {old_id} is a dangling id")
+        elif old.fm.get("superseded_by") != r.id:
+            errs.append(f"{where}: supersedes {old_id}, but {old_id}.superseded_by is {old.fm.get('superseded_by')}")
+    # canonical form: the CLI is the only writer, so a record must round-trip byte for byte
+    if r.path.read_text() != r.text():
+        errs.append(f"{where}: front matter is not in canonical form (key order or quoting); rewrite it via the CLI")
+    return errs
+
+
+def link_errors(b: Bundle) -> list[str]:
+    errs = []
+    for p in sorted(b.root.rglob("*.md")):
+        if ".recall" in p.relative_to(b.root).parts:
+            continue
+        for target in LINK_RE.findall(p.read_text()):
+            if "://" in target or target.startswith(("mailto:", "#")):
+                continue
+            if not (p.parent / target.split("#", 1)[0]).exists():
+                errs.append(f"{b.rel(p)}: dangling link {target}")
+    return errs
+
+
+def lint(root: Path, claude_md: Path | None = None) -> list[str]:
+    b = Bundle.load(root)
+    day = today()
+    errs = list(b.load_errors)
+    ids: dict[str, Record] = {}
+    for r in b.records:
+        if r.id in ids:
+            errs.append(f"{b.rel(r.path)}: id {r.id} is also used by {b.rel(ids[r.id].path)}")
+        ids[r.id] = r
+    for r in b.records:
+        errs += validate_record(b, r, ids, day)
+    errs += link_errors(b)
+    for path, expected in generated_files(b, day).items():
+        name = b.rel(path)
+        if not path.exists():
+            errs.append(f"{name}: missing; run `knowledge index`")
+            continue
+        actual = path.read_text()
+        if path.name in ACTIVE_FILES:
+            first, _, body = actual.partition("\n")
+            m = ACTIVE_HEADER_RE.match(first)
+            if not m or m.group(1) != short_hash(body):
+                errs.append(f"{name}: hand-edited (its content doesn't match its generated hash); "
+                            "make the change in a record and run `knowledge index`")
+            elif actual != expected:
+                errs.append(f"{name}: out of date (a record changed or a date window moved); run `knowledge index`")
+        elif actual != expected:
+            errs.append(f"{name}: differs from the generated index (hand edit or stale); run `knowledge index`")
+    errs += active_budget_errors(b.root)
+    errs += claude_md_errors(b, claude_md_files(root, claude_md))
+    return errs
+
+
+def claude_md_files(root: Path, workspace: Path | None) -> list[Path]:
+    """The CLAUDE.md files a bundle backs: the workspace one (or the given stand-in), then config global_claude_md
+    when it names a different file (its default is the workspace file itself, so one file is checked)."""
+    ws_file = CFG.workspace_root / "CLAUDE.md"
+    files = [workspace or ws_file]
+    if CFG.global_claude_md.resolve() != ws_file.resolve():
+        files.append(CFG.global_claude_md)
+    return files
+
+
+# ---------------------------------------------------------------- write commands
+
+def next_id(b: Bundle, kind: str, slug: str, decided: dt.date | None) -> str:
+    if kind == "directive":
+        nums = [int(m.group(1)) for r in b.records if (m := ID_PATTERNS["directive"].match(r.id))]
+        return f"D-{max(nums, default=0) + 1:04d}"
+    if kind == "decision":
+        day = decided.isoformat()
+        seqs = [int(m.group(2)) for r in b.records
+                if (m := ID_PATTERNS["decision"].match(r.id)) and m.group(1) == day]
+        return f"R-{day}-{max(seqs, default=0) + 1:02d}"
+    return f"{'E' if kind == 'entity' else 'C'}-{slug}"
+
+
+def record_path(root: Path, kind: str, rid: str, slug: str, category: str | None) -> Path:
+    d = root / KIND_DIRS[kind]
+    if kind in ("directive", "decision"):
+        return d / f"{rid}-{slug}.md"
+    if kind == "entity":
+        return d / category / f"{slug}.md"
+    return d / f"{slug}.md"
+
+
+def cmd_add(args) -> int:
+    root, kind = args.root, args.kind
+    actor = check_actor(args.by)
+    b = Bundle.load(root)
+    title = one_line(args.title, "--title")
+    fm: dict = {"type": kind, "id": "", "title": title, "description": one_line(args.description, "--description"),
+                "status": args.status}
+    sources = [parse_source(s) for s in args.source]
+    if kind in SOURCED_KINDS and not sources:
+        raise KnowledgeError(f"a {kind} needs --source (gb:<id>, jira:<KEY>[#c<id>], commit:<sha>, "
+                             "transcript:<session>[@<time>] or terminal:<date>[@<session>]); refusing to write it")
+    decided = None
+    if kind == "decision":
+        decided = parse_day(args.decided_at, "--decided-at")
+        fm["decided_at"] = args.decided_at
+    if args.stale_after:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.stale_after):
+            raise KnowledgeError("--stale-after must be a date, YYYY-MM-DD")
+        fm["stale_after"] = parse_day(args.stale_after, "--stale-after").isoformat()
+    if args.scope:
+        if not SCOPE_RE.match(args.scope):
+            raise KnowledgeError(f"--scope {args.scope!r} must be one lowercase lane scope")
+        fm["scope"] = args.scope
+    if kind == "directive":
+        if not args.trigger:
+            raise KnowledgeError("a directive needs at least one --trigger phrase or regex")
+        fm["trigger"] = check_triggers(args.trigger)
+        fm["repeats"] = args.repeats
+    if sources:
+        fm["sources"] = list({s["id"]: s for s in sources}.values())
+    if args.verified_by:
+        fm["verified"] = [{"by": check_actor(args.verified_by), "at": now_utc()}]
+    fm["generated"] = {"by": actor, "at": now_utc()}
+    if args.tags:
+        fm["tags"] = args.tags
+
+    slug = args.slug or slugify(title)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+        raise KnowledgeError(f"--slug {slug!r} must be lowercase letters, digits and hyphens")
+    rid = next_id(b, kind, slug, decided)
+    if rid in b.by_id():
+        raise KnowledgeError(f"{rid} already exists; supersede or deprecate it instead")
+    fm["id"] = rid
+
+    if kind in SECTIONS:
+        texts = [args.rule, args.why, args.apply_when] if kind == "directive" else [args.ruling, args.context, args.effect]
+        body = "".join(f"\n## {h}\n\n{t.strip()}\n" for h, t in zip(SECTIONS[kind], texts))
+    else:
+        text = sys.stdin.read() if args.body == "-" else args.body
+        if not text.strip():
+            raise KnowledgeError("--body is empty")
+        body = f"\n{text.strip()}\n"
+    rec = Record(record_path(root, kind, rid, slug, getattr(args, "category", None)), fm, f"# {title}\n" + body)
+    if rec.path.exists():
+        raise KnowledgeError(f"{rec.path} already exists")
+    write_atomic(rec.path, rec.text())
+    append_log(root, actor, "add", rid, title)
+    finish(root, f"added {rid}: {Bundle.load(root).rel(rec.path)}")
+    return 0
+
+
+def deprecation(actor: str, reason: str) -> dict:
+    return {"at": now_utc(), "by": actor, "reason": one_line(reason, "--reason")}
+
+
+def cmd_supersede(args) -> int:
+    actor = check_actor(args.by)
+    b = Bundle.load(args.root)
+    old, new = b.get(args.old), b.get(args.new)
+    if old.id == new.id:
+        raise KnowledgeError("a record can't supersede itself")
+    if old.kind != new.kind:
+        raise KnowledgeError(f"{old.id} is a {old.kind} and {new.id} is a {new.kind}; supersede within one kind")
+    if old.fm.get("status") == "deprecated":
+        raise KnowledgeError(f"{old.id} is already deprecated" + (
+            f" (superseded by {old.fm['superseded_by']})" if old.fm.get("superseded_by") else ""))
+    if new.fm.get("status") == "deprecated":
+        raise KnowledgeError(f"{new.id} is deprecated; it can't supersede anything")
+    reason = args.reason or f"superseded by {new.id}"
+    old.fm.update(status="deprecated", superseded_by=new.id, deprecation=deprecation(actor, reason))
+    new.fm["supersedes"] = sorted(set(new.fm.get("supersedes") or []) | {old.id})
+    # write both before regenerating; a crash between the two replaces leaves lint failing on the unpaired link
+    write_atomic(new.path, new.text())
+    write_atomic(old.path, old.text())
+    append_log(args.root, actor, "supersede", old.id, reason)
+    finish(args.root, f"{old.id} deprecated, superseded by {new.id}")
+    return 0
+
+
+def cmd_deprecate(args) -> int:
+    actor = check_actor(args.by)
+    r = Bundle.load(args.root).get(args.id)
+    if r.fm.get("status") == "deprecated":
+        raise KnowledgeError(f"{r.id} is already deprecated")
+    r.fm.update(status="deprecated", deprecation=deprecation(actor, args.reason))
+    write_atomic(r.path, r.text())
+    append_log(args.root, actor, "deprecate", r.id, args.reason)
+    finish(args.root, f"{r.id} deprecated")
+    return 0
+
+
+def cmd_bump(args) -> int:
+    actor = check_actor(args.by)
+    r = Bundle.load(args.root).get(args.id)
+    if r.kind != "directive":
+        raise KnowledgeError(f"{r.id} is a {r.kind}; only a directive counts repeats")
+    if r.fm.get("status") != "stable":
+        raise KnowledgeError(f"{r.id} is {r.fm.get('status')}; bump the directive that is in force")
+    src = parse_source(args.source)
+    r.fm["repeats"] = int(r.fm.get("repeats", 0)) + 1
+    r.fm["sources"] = [s for s in r.fm.get("sources", []) if s["id"] != src["id"]] + [src]
+    added = [t for t in check_triggers(args.trigger) if t not in r.fm["trigger"]]
+    r.fm["trigger"] = r.fm["trigger"] + added
+    write_atomic(r.path, r.text())
+    detail = f"repeat {r.fm['repeats']} from {src['id']}" + (f"; trigger += {added}" if added else "")
+    append_log(args.root, actor, "bump", r.id, detail)
+    finish(args.root, f"{r.id}: {detail}")
+    return 0
+
+
+def finish(root: Path, message: str) -> None:
+    print(message)
+    for w in regenerate(root):
+        print(f"warning: {w}", file=sys.stderr)
+
+
+def cmd_index(args) -> int:
+    finish(args.root, f"regenerated indexes and {', '.join(ACTIVE_FILES)} under {args.root}")
+    return 0
+
+
+def cmd_lint(args) -> int:
+    errs = lint(args.root, args.claude_md)
+    for e in errs:
+        print(e)
+    print(f"lint: {len(errs)} problem(s)" if errs else "lint: ok", file=sys.stderr)
+    return 1 if errs else 0
+
+
+def git(top: Path, *argv: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(top), *argv], check=check, capture_output=True, text=True)
+
+
+def cmd_commit(args) -> int:
+    root = args.root.resolve()
+    try:
+        inside = git(root, "rev-parse", "--show-toplevel", check=False)
+    except FileNotFoundError:
+        raise KnowledgeError("git is not installed; `knowledge commit` needs it") from None
+    if inside.returncode != 0:
+        raise KnowledgeError(f"{root} is not inside a git repository, so there is nothing to commit to; "
+                             "run `git init` in the workspace (or keep the bundle in one) and retry")
+    errs = lint(root, args.claude_md)
+    if errs:
+        for e in errs:
+            print(e)
+        raise KnowledgeError(f"lint found {len(errs)} problem(s); not committing")
+    top = Path(inside.stdout.strip())
+    spec = str(root.relative_to(top)) + "/"
+    # .recall/ holds transcript text, which can include secrets: it never enters git, gitignored or not.
+    pathspec = [spec, f":(exclude){spec}{RECALL_DIR}"]
+    git(top, "add", "-A", "--", *pathspec)
+    if git(top, "diff", "--cached", "--quiet", "--", spec, check=False).returncode == 0:
+        print("nothing to commit under " + spec)
+        return 0
+    subject = one_line(args.message, "-m")
+    prefix = CFG.commit_prefix
+    if prefix and not subject.startswith(prefix + " "):
+        subject = f"{prefix} {subject}"
+    log_diff = git(top, "diff", "--cached", "-U0", "--", spec + "log.md").stdout
+    writes = [ln[1:] for ln in log_diff.splitlines() if ln.startswith("+- ")]
+    body = "Knowledge writes in this commit:\n" + "\n".join(writes) if writes else "Regenerated indexes only."
+    git(top, "commit", "-m", subject, "-m", body, "--", spec)
+    print(git(top, "log", "-1", "--format=%h %s").stdout.strip())
+    return 0
+
+
+def cmd_retrigger(args) -> int:
+    """Tighten a noisy trigger: replace or drop regexes on a stable directive, with a logged reason."""
+    actor = check_actor(args.by)
+    r = Bundle.load(args.root).get(args.id)
+    if r.kind != "directive" or r.fm.get("status") != "stable":
+        raise KnowledgeError(f"{r.id} is not a stable directive")
+    old = list(r.fm.get("trigger") or [])
+    missing = [t for t in args.drop if t not in old]
+    if missing:
+        raise KnowledgeError(f"{r.id} has no trigger {missing[0]!r}; its triggers are {old}")
+    new = [t for t in old if t not in args.drop]
+    new += [t for t in check_triggers(args.add) if t not in new]
+    if not new:
+        raise KnowledgeError(f"{r.id} would have no trigger left; add one with --add")
+    old_u = list(r.fm.get("trigger_unless") or [])
+    missing = [u for u in args.drop_unless if u not in old_u]
+    if missing:
+        raise KnowledgeError(f"{r.id} has no trigger_unless {missing[0]!r}; it has {old_u}")
+    new_u = [u for u in old_u if u not in args.drop_unless]
+    new_u += [u for u in check_triggers(args.unless) if u not in new_u]
+    if new == old and new_u == old_u:
+        raise KnowledgeError("nothing to change")
+    r.fm["trigger"] = new
+    if new_u:
+        r.fm["trigger_unless"] = new_u
+    else:
+        r.fm.pop("trigger_unless", None)
+    write_atomic(r.path, r.text())
+    detail = f"trigger {old} -> {new}"
+    if new_u != old_u:
+        detail += f", trigger_unless {old_u} -> {new_u}"
+    detail += f": {one_line(args.reason, '--reason')}"
+    append_log(args.root, actor, "retrigger", r.id, detail)
+    finish(args.root, f"{r.id}: {detail}")
+    return 0
+
+
+# ---------------------------------------------------------------- trigger check (hooks)
+
+@dataclass
+class Trigger:
+    id: str
+    scope: str
+    regex: re.Pattern
+    unless: re.Pattern | None  # a match whose paragraph hits this states an exempt case, not a breach
+    rule: str
+
+
+def load_triggers(root: Path) -> list[Trigger]:
+    path = root / TRIGGERS_NAME
+    if not path.exists():
+        raise KnowledgeError(f"{path} is missing; run `knowledge index`")
+    out = []
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 5:
+            raise KnowledgeError(f"{path}:{n}: expected 5 tab-separated columns; run `knowledge index`")
+        rid, scope, rx, unless, rule = parts
+        out.append(Trigger(rid, scope, re.compile(rx, re.M), re.compile(unless) if unless else None, rule))
+    return out
+
+
+def session_scopes(cwd: str, workspace: Path) -> set[str] | None:
+    """The scopes whose directives apply to a session started in cwd; None outside the workspace."""
+    try:
+        rel = Path(cwd).resolve().relative_to(workspace.resolve()).parts
+    except ValueError:
+        return None
+    scopes = {"all-lanes", CLAUDE_MD_SCOPE}
+    # The PM runs at the workspace root. A worktree under .claude/worktrees is a checkout of the workspace repo, not the PM.
+    if not rel or (rel[0] == ".claude" and rel[1:2] != ("worktrees",)):
+        scopes.add("pm")
+        return scopes
+    repo = rel[1] if rel[0] == CFG.lanes_dir and len(rel) > 1 else rel[0]
+    if repo in CFG.repo_scopes:
+        scopes.add(CFG.repo_scopes[repo])
+    return scopes
+
+
+def match_triggers(text: str, triggers: list[Trigger], scopes: set[str] | None) -> list[tuple[Trigger, re.Match]]:
+    """First matching trigger per directive, in id order; scopes None means every trigger."""
+    low, hits, seen = text.lower(), [], set()
+    for t in triggers:
+        if t.id in seen or (scopes is not None and t.scope not in scopes):
+            continue
+        for m in t.regex.finditer(low):
+            if negated(low, m.start()) or quoted(low, m.start(), m.end()) or exempt(low, m.start(), t.unless):
+                continue
+            hits.append((t, m))
+            seen.add(t.id)
+            break
+    return hits
+
+
+def negated(low: str, start: int) -> bool:
+    """A match the same line negates just before it ("without a second review round") states the rule, not a breach."""
+    line_start = low.rfind("\n", 0, start) + 1
+    return bool(NEGATION_RE.search(low[max(line_start, start - NEGATION_WINDOW):start]))
+
+
+def quoted(low: str, start: int, end: int) -> bool:
+    """The match sits inside a quoted span on its line: it names the phrase rather than using it."""
+    line_start = low.rfind("\n", 0, start) + 1
+    line_end = low.find("\n", end)
+    line = low[line_start:len(low) if line_end < 0 else line_end]
+    return any(q.start() < start - line_start and end - line_start < q.end() for q in QUOTE_SPAN_RE.finditer(line))
+
+
+def exempt(low: str, start: int, unless: re.Pattern | None) -> bool:
+    """The match's paragraph names a case the directive itself exempts (its trigger_unless), and doesn't
+    negate it: "no IAM, no spend" lists the exemptions as absent, so the reminder still applies."""
+    if unless is None:
+        return False
+    para_start = low.rfind("\n\n", 0, start)
+    para_end = low.find("\n\n", start)
+    lo = para_start + 2 if para_start >= 0 else 0
+    para = low[lo:len(low) if para_end < 0 else para_end]
+    return any(not negated(low, lo + m.start()) for m in unless.finditer(para))
+
+
+def snippet(text: str, start: int, end: int, width: int = 120) -> str:
+    pad = max(0, (width - (end - start)) // 2)
+    s, e = max(0, start - pad), min(len(text), end + pad)
+    return ("…" if s else "") + " ".join(text[s:e].split()) + ("…" if e < len(text) else "")
+
+
+def hits_log_path(root: Path) -> Path:
+    env = os.environ.get("KNOWLEDGE_HITS_LOG")
+    return Path(env) if env else CFG.workspace_root / ".claude" / "knowledge-hits.log"
+
+
+def log_hits(root: Path, event: str, cwd: str, hits, text: str) -> None:
+    path = hits_log_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        for t, m in hits:
+            f.write(f"{now_utc()}\t{event}\t{cwd}\t{t.id}\t{snippet(text, m.start(), m.end())}\n")
+
+
+def hit_reason(hits, text: str) -> str:
+    parts = [f"{t.id}: {t.rule} (matched \"{snippet(text, m.start(), m.end(), 80)}\")" for t, m in hits]
+    return " | ".join(parts)
+
+
+def correction_source(prompt: str) -> str | None:
+    """The --source to cite if this prompt is the human's, or None when its wrapper shows someone else wrote it.
+
+    UserPromptSubmit also runs on bus messages, subagent hand-backs and harness notices, each with its wrapper at the
+    start of `prompt`. Its event has no origin field, so unwrapped text may be the human's or a lane's resume
+    prompt. A board in config peer_boards_as_human is a peer even when it posts with the human's from= and human="true".
+    """
+    if prompt.startswith(HARNESS_PREFIXES + ("<agent-message",)):
+        return None
+    tag = CHANNEL_TAG_RE.match(prompt)
+    if not tag:
+        return "terminal:<date>"
+    attrs = dict(CHANNEL_ATTR_RE.findall(tag.group(1)))
+    if attrs.get("human") != "true" or attrs.get("from") != CFG.human \
+            or attrs.get("board") in CFG.peer_boards_as_human:
+        return None
+    return f"gb:{attrs.get('message_id') or attrs.get('post_id')}"
+
+
+def cmd_check(args) -> int:
+    """Match text against .triggers.tsv. Hook modes read the hook's JSON on stdin and print the hook's reply."""
+    root = args.root
+    raw = sys.stdin.read()
+    if args.hook is None:
+        hits = match_triggers(raw, load_triggers(root), set(args.scope) if args.scope else None)
+        for t, m in hits:
+            print(f"{t.id}\t{t.regex.pattern}\t{snippet(raw, m.start(), m.end())}")
+        return 1 if hits else 0
+    event = json.loads(raw)
+    cwd = str(event.get("cwd") or "")
+    if args.hook == "session-start":
+        # The event's cwd follows a `cd`, which would drop a PM's rules at /clear; the project dir doesn't move.
+        cwd = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+        if not cwd:
+            raise KnowledgeError("session-start: the hook event has no cwd, so ACTIVE-pm.md can't be selected")
+    scopes = session_scopes(cwd, CFG.workspace_root) if cwd else None
+    if scopes is None:
+        return 0  # not a workspace session
+    if args.hook == "session-start":
+        if "pm" in scopes:
+            sys.stdout.write((root / ACTIVE_PM_NAME).read_text())
+        return 0
+    if args.hook == "prompt":
+        prompt = str(event.get("prompt") or "")
+        source = correction_source(prompt)
+        if source and CFG.correction_cue.search(prompt.lower().replace("’", "'")):  # chat apps send curly apostrophes
+            h = CFG.human
+            print(f"This may be a repeated correction. Only if {h} wrote it and is repeating themselves: before replying, "
+                  f"run `knowledge recall \"<topic>\"` and either `knowledge bump D-xxxx --source {source}` (widening "
+                  "its --trigger) or `knowledge add directive` for a new rule. This hook only matches phrases and "
+                  f"can't tell {h}'s typing from a lane's resume prompt, so otherwise ignore this line and change no "
+                  "rule.")
+        return 0
+    if args.hook == "stop":
+        if event.get("stop_hook_active"):
+            return 0  # this stop already follows a block; never loop
+        text = str(event.get("last_assistant_message") or "")
+    else:  # pretooluse
+        if event.get("tool_name") != DM_TOOL:
+            return 0
+        text = str((event.get("tool_input") or {}).get("body") or "")
+    hits = match_triggers(text, load_triggers(root), scopes)
+    if not hits:
+        return 0
+    log_hits(root, args.hook, cwd, hits, text)
+    reason = hit_reason(hits, text)
+    if args.hook == "stop":
+        print(json.dumps({"decision": "block", "reason": (
+            f"Your reply hits a standing directive. {reason}. Correct it under the reply now, or say why this "
+            "case differs.")}))
+    else:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": f"dm_send blocked by a standing directive. {reason}. Rewrite the message, "
+                                        "or say in it why this case differs without the matched phrase."}}))
+    return 0
+
+
+# ---------------------------------------------------------------- transcript extract (.recall)
+
+SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+# User-record text that the harness wrote, not a person: command wrappers, `!` shell echoes, task notices.
+HARNESS_PREFIXES = ("<task-notification", "<command-", "<local-command", "<bash-", "<user-prompt-submit-hook",
+                    "Caveat: The messages below", "[Request interrupted", "Another Claude session sent a message:")
+# A message absorbed mid-turn is only an attachment record. Its origin says who sent it; the other origins aren't recalled.
+QUEUED_ROLES = {"channel": "channel", "human": "user"}
+
+
+def project_key(path: Path) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path.resolve()))
+
+
+def claude_projects_dir() -> Path:
+    """Where Claude Code keeps transcripts: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base).expanduser() if base else Path.home() / ".claude") / "projects"
+
+
+def workspace_project_keys(projects_dir: Path) -> list[str]:
+    """The workspace's own transcript directory and those under it: anchors, lanes and worktrees, not `-tmp-` rehearsals."""
+    key = project_key(CFG.workspace_root)
+    if not projects_dir.is_dir():
+        raise KnowledgeError(f"no transcript directory {projects_dir}")
+    return sorted(p.name for p in projects_dir.iterdir() if p.is_dir() and (p.name == key or p.name.startswith(key + "-")))
+
+
+def queued_rows(rec: dict) -> list[tuple[str, str]]:
+    """(role, text) of a human or bus message absorbed mid-turn, which has no user record of its own."""
+    att = rec.get("attachment") or {}
+    if att.get("type") != "queued_command":
+        return []
+    origin = att.get("origin")
+    role = QUEUED_ROLES.get(origin.get("kind")) if isinstance(origin, dict) else None
+    prompt = att.get("prompt")
+    if role is None or not isinstance(prompt, str):
+        return []
+    text = SYSTEM_REMINDER_RE.sub("", prompt).strip()
+    if not text or (role == "user" and text.startswith(HARNESS_PREFIXES)):
+        return []
+    return [(role, text)]
+
+
+def transcript_rows(rec: dict) -> list[tuple[str, str]]:
+    """(role, text) for each human, assistant or bus-message text block of one transcript record."""
+    kind = rec.get("type")
+    if rec.get("isSidechain") or rec.get("isCompactSummary"):
+        return []
+    if kind == "attachment":
+        return queued_rows(rec)
+    if kind not in ("user", "assistant"):
+        return []
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, str):
+        texts = [content]
+    elif isinstance(content, list):
+        texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    else:
+        return []
+    rows = []
+    for text in texts:
+        text = SYSTEM_REMINDER_RE.sub("", text).strip()
+        if not text:
+            continue
+        role = kind
+        if kind == "user":
+            if text.startswith("<channel"):
+                role = "channel"  # a grayboard DM or post, including the human's human="true" relays
+            elif rec.get("isMeta") or text.startswith(HARNESS_PREFIXES):
+                continue
+        rows.append((role, text))
+    return rows
+
+
+def recall_line(session: str, ts: str, role: str, text: str) -> str:
+    flat = text.replace("\r", "").replace("\t", " ").replace("\n", " ⏎ ")
+    return f"{session}\t{ts}\t{role}\t{flat}\n"
+
+
+def extract_file(src: Path, dst: Path, state: dict | None) -> tuple[dict, int]:
+    """Append the new complete lines of one append-only jsonl; rebuild when it was replaced or truncated."""
+    st = src.stat()
+    offset = 0
+    if state and state.get("inode") == st.st_ino and st.st_size >= state.get("offset", 0) and dst.exists():
+        offset = state["offset"]
+    with src.open("rb") as f:
+        f.seek(offset)
+        data = f.read()
+    end = data.rfind(b"\n") + 1  # a partial last line waits for the next run
+    lines = []
+    for raw in data[:end].splitlines():
+        try:
+            rec = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue  # a torn or non-JSON line carries no text we could recall
+        if not isinstance(rec, dict):
+            continue
+        ts = str(rec.get("timestamp") or "")[:19]
+        ts = ts + "Z" if ts else "?"
+        lines += [recall_line(src.stem, ts, role, text) for role, text in transcript_rows(rec)]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with dst.open("a" if offset else "w") as out:
+        out.writelines(lines)
+    return {"inode": st.st_ino, "offset": offset + end, "out": dst.name}, len(lines)
+
+
+def cmd_extract(args) -> int:
+    recall = args.root / RECALL_DIR
+    recall.mkdir(parents=True, exist_ok=True)
+    # Transcripts can hold secrets: keep the extracts out of git even where the workspace .gitignore doesn't.
+    if not (recall / ".gitignore").exists():
+        write_atomic(recall / ".gitignore", "*\n")
+    # Several sessions often end at once, each running extract; two runs appending from one offset would duplicate rows.
+    with (recall / RECALL_LOCK).open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return extract_projects(args, recall)
+
+
+def extract_projects(args, recall: Path) -> int:
+    manifest_path = recall / RECALL_MANIFEST
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"files": {}}
+    projects_dir = args.projects_dir or claude_projects_dir()
+    keys = args.project or workspace_project_keys(projects_dir)
+    if args.all_projects:
+        keys = sorted(p.name for p in projects_dir.iterdir() if p.is_dir())
+    files = new_lines = 0
+    for key in keys:
+        d = projects_dir / key
+        if not d.is_dir():
+            raise KnowledgeError(f"no transcript directory {d}")
+        for src in sorted(d.glob("*.jsonl")):
+            state = manifest["files"].get(str(src))
+            if state and state.get("offset") == src.stat().st_size and state.get("inode") == src.stat().st_ino:
+                continue
+            manifest["files"][str(src)], n = extract_file(src, recall / f"{src.stem}.txt", state)
+            files += 1
+            new_lines += n
+    manifest["updated"] = now_utc()
+    write_atomic(manifest_path, json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+    if not args.quiet:
+        size = sum(p.stat().st_size for p in recall.glob("*.txt"))
+        print(f"extract: {files} transcript(s) read, {new_lines} new line(s); {recall} holds "
+              f"{len(list(recall.glob('*.txt')))} session file(s), {size / 1e6:.1f} MB")
+    return 0
+
+
+# ---------------------------------------------------------------- recall
+
+RECALL_KINDS = (*KIND_DIRS, "transcript")
+KIND_WEIGHTS = (("id", 10), ("title", 8), ("description", 4), ("trigger", 2), ("tags", 2))
+
+
+def recall_terms(spec: str) -> list[str]:
+    import shlex
+    try:
+        terms = shlex.split(spec)
+    except ValueError:
+        terms = spec.split()
+    terms = [t.lower() for t in terms if t.strip()]
+    if not terms:
+        raise KnowledgeError("recall needs at least one term")
+    return terms
+
+
+def record_when(r: Record) -> str:
+    return str(r.fm.get("decided_at") or (r.fm.get("generated") or {}).get("at") or "")
+
+
+def anchor(text: str, terms: list[str]) -> tuple[int, int]:
+    """Where to centre a snippet: the first occurrence of the rarest term present; (-1, 0) when none is."""
+    low = text.lower()
+    present = [t for t in terms if t in low]
+    if not present:
+        return -1, 0
+    t = min(present, key=low.count)
+    return low.find(t), len(t)
+
+
+def recall_records(b: Bundle, terms: list[str], kinds: set[str], since: str | None, limit: int) -> list[str]:
+    scored = []
+    for r in b.records:
+        if r.kind not in kinds or (since and r.kind == "decision" and str(r.fm.get("decided_at", ""))[:10] < since):
+            continue
+        fields = {k: str(r.fm.get(k, "")).lower() for k, _ in KIND_WEIGHTS}
+        body = r.body.lower()
+        matched, score = 0, 0
+        for term in terms:
+            best = max((w for k, w in KIND_WEIGHTS if term in fields[k]), default=0)
+            if not best and term in body:
+                best = 1 + min(body.count(term), 3) * 0.5
+            if best:
+                matched += 1
+                score += best
+        if matched:
+            scored.append((r.fm.get("status") == "deprecated", -matched, -score, record_when(r), r))
+    # deprecated last, then most terms, then best field score; ties newest first (stable sort, recency pass first)
+    scored.sort(key=lambda s: s[3], reverse=True)
+    scored.sort(key=lambda s: (s[0], s[1], s[2]))
+    rows = []
+    for dep, neg_matched, _, when, r in scored[:limit]:
+        text = r.text()
+        low = text.lower()
+        first = min((low.find(t) for t in terms if t in low), default=0)
+        line = text.count("\n", 0, first) + 1
+        prose = r.body.split("\n", 2)[-1] if r.body.lstrip().startswith("# ") else r.body  # past the title line
+        bpos, blen = anchor(prose, terms)
+        snip = f" | {snippet(prose, bpos, bpos + blen, 140)}" if bpos >= 0 else ""
+        mark = ""
+        if dep:
+            mark = " [DEPRECATED" + (f", superseded by {r.fm['superseded_by']}" if r.fm.get("superseded_by") else "") + "]"
+        tally = "" if -neg_matched == len(terms) else f" ({-neg_matched}/{len(terms)} terms)"
+        rows.append(f"{r.id} [{r.kind}]{mark}{tally} {r.fm.get('description', '')} — {b.rel(r.path)}:{line}{snip}")
+    return rows
+
+
+def recall_transcripts(root: Path, terms: list[str], since: str | None, roles: set[str] | None,
+                       limit: int) -> tuple[list[str], int]:
+    """Lines holding every term, newest first, one per distinct text (resumed sessions repeat history)."""
+    found, seen = [], set()
+    for path in sorted((root / RECALL_DIR).glob("*.txt")):
+        with path.open(errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                low = line.lower()
+                if not all(t in low for t in terms):
+                    continue
+                parts = line.rstrip("\n").split("\t", 3)
+                if len(parts) != 4:
+                    continue
+                session, ts, role, text = parts
+                if (since and ts < since) or (roles and role not in roles):
+                    continue
+                key = hashlib.sha1(text.encode()).digest()
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append((ts, session, role, text, path.name, n))
+    found.sort(key=lambda x: x[0], reverse=True)
+    rows = []
+    for ts, session, role, text, name, n in found[:limit]:
+        pos, n_ = anchor(text, terms)
+        rows.append(f"{session[:8]}@{ts[:16]} {role}: {snippet(text, pos, pos + n_, 240)} — "
+                    f"{RECALL_DIR}/{name}:{n}")
+    return rows, len(found)
+
+
+def cmd_recall(args) -> int:
+    root = args.root
+    terms = recall_terms(args.terms)
+    kinds = set(args.kind or RECALL_KINDS)
+    since = args.since
+    if since:
+        parse_day(since, "--since")
+    out, total_rows = [], 0
+    rec_kinds = kinds & set(KIND_DIRS)
+    if rec_kinds:
+        rows = recall_records(Bundle.load(root), terms, rec_kinds, since, args.limit)
+        out += ["## Records", *rows] if rows else ["## Records", "- no match"]
+        total_rows += len(rows)
+    if "transcript" in kinds:
+        if not any((root / RECALL_DIR).glob("*.txt")):
+            out += ["## Transcripts", f"- no extracts in {RECALL_DIR}/ yet; run `knowledge extract`"]
+        else:
+            rows, n = recall_transcripts(root, terms, since, set(args.role) if args.role else None, args.limit)
+            more = f" (showing {len(rows)} of {n} distinct lines, newest first)" if n > len(rows) else ""
+            out += [f"## Transcripts{more}", *rows] if rows else ["## Transcripts", "- no line holds every term"]
+            total_rows += len(rows)
+    cap = RECALL_TOKEN_CAP * CHARS_PER_TOKEN
+    text, cut = "", 0
+    for i, line in enumerate(out):
+        if len(text) + len(line) + 1 > cap:
+            cut = sum(1 for x in out[i:] if not x.startswith("## "))
+            break
+        text += line + "\n"
+    if cut:
+        text += f"… {cut} row(s) cut at the {RECALL_TOKEN_CAP}-token cap; narrow the terms or use --kind/--since/--limit\n"
+    sys.stdout.write(text)
+    return 0 if total_rows else 1
+
+
+# ---------------------------------------------------------------- CLI
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="knowledge",
+        description="Write, index and lint the knowledge bundle (OKF v0.2 Markdown). Every write regenerates "
+                    "the indexes and ACTIVE.md and appends to log.md; nothing is ever deleted.")
+    p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=f"bundle root (default {DEFAULT_ROOT})")
+    p.add_argument("--claude-md", type=Path, metavar="PATH",
+                   help="stands in for the workspace CLAUDE.md, which with config global_claude_md must cite every "
+                        "stable claude-md directive as [D-xxxx] (lint, commit; default: <workspace_root>/CLAUDE.md)")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    add = sub.add_parser("add", help="add a directive, decision, entity or concept")
+    kinds = add.add_subparsers(dest="kind", required=True, metavar="KIND")
+    for kind in KIND_DIRS:
+        k = kinds.add_parser(kind, help=CFG.kind_blurbs()[kind])
+        k.add_argument("--title", required=True, help="one line; the body's heading")
+        k.add_argument("--description", required=True, help="one line; what ACTIVE.md and the indexes show")
+        k.add_argument("--slug", help="file-name slug (default: from the title)")
+        k.add_argument("--source", action="append", default=[], metavar="KIND:REF",
+                       help="provenance, repeatable: gb:<id>, jira:<KEY>[#c<id>], commit:<sha>, "
+                            "transcript:<session>[@<time>], terminal:<date>[@<session>]"
+                            + ("; required" if kind in SOURCED_KINDS else ""))
+        k.add_argument("--status", choices=("draft", "stable"), default="stable")
+        k.add_argument("--stale-after", metavar="YYYY-MM-DD", help="the record leaves ACTIVE.md after this date")
+        k.add_argument("--scope", help=f"scope: {CFG.scopes_doc}")
+        k.add_argument("--verified-by", metavar="human:NAME", help="who confirmed the wording")
+        k.add_argument("--tags", nargs="+")
+        k.add_argument("--by", metavar="lane:HANDLE", help="the writer (default $KNOWLEDGE_ACTOR)")
+        if kind == "directive":
+            k.add_argument("--rule", required=True)
+            k.add_argument("--why", required=True)
+            k.add_argument("--apply-when", required=True)
+            k.add_argument("--trigger", action="append", required=True,
+                           help="lowercase phrase or regex the Stop hook matches; repeatable")
+            k.add_argument("--repeats", type=int, default=0, help="corrections already on record (default 0)")
+        elif kind == "decision":
+            k.add_argument("--decided-at", required=True, metavar="DATE", help=f"when {CFG.human} ruled (ISO date/time)")
+            k.add_argument("--ruling", required=True, help=f"{CFG.human}'s words, quoted")
+            k.add_argument("--context", required=True)
+            k.add_argument("--effect", required=True, help="what it changed")
+        else:
+            if kind == "entity":
+                k.add_argument("--category", required=True, choices=ENTITY_CATEGORIES)
+            k.add_argument("--body", required=True, help="the record's prose; - reads stdin")
+        k.set_defaults(func=cmd_add)
+
+    s = sub.add_parser("supersede", help="deprecate OLD and link it to NEW (both exist, same kind) in one step")
+    s.add_argument("old")
+    s.add_argument("new")
+    s.add_argument("--reason")
+    s.add_argument("--by", metavar="lane:HANDLE")
+    s.set_defaults(func=cmd_supersede)
+
+    d = sub.add_parser("deprecate", help="retire a record (a window ended, a ticket closed, a grant expired)")
+    d.add_argument("id")
+    d.add_argument("--reason", required=True)
+    d.add_argument("--by", metavar="lane:HANDLE")
+    d.set_defaults(func=cmd_deprecate)
+
+    bp = sub.add_parser("bump", help="record a repeated correction of a directive: repeats += 1, add the source")
+    bp.add_argument("id")
+    bp.add_argument("--source", required=True, metavar="KIND:REF")
+    bp.add_argument("--trigger", action="append", default=[], help="widen the trigger list; repeatable")
+    bp.add_argument("--by", metavar="lane:HANDLE")
+    bp.set_defaults(func=cmd_bump)
+
+    sub.add_parser("index", help="regenerate every index.md and ACTIVE.md from the records").set_defaults(
+        func=cmd_index)
+    sub.add_parser("lint", help="validate the bundle; exit 1 on any problem").set_defaults(func=cmd_lint)
+
+    rt = sub.add_parser("retrigger", help="tighten a noisy trigger: drop or replace regexes, with a logged reason")
+    rt.add_argument("id")
+    rt.add_argument("--drop", action="append", default=[], metavar="REGEX", help="remove this trigger; repeatable")
+    rt.add_argument("--add", action="append", default=[], metavar="REGEX", help="add this trigger; repeatable")
+    rt.add_argument("--unless", action="append", default=[], metavar="REGEX",
+                    help="add an exemption: a hit whose paragraph matches it doesn't fire; repeatable")
+    rt.add_argument("--drop-unless", action="append", default=[], metavar="REGEX",
+                    help="remove this exemption; repeatable")
+    rt.add_argument("--reason", required=True, help="why (e.g. the false positive it fired on)")
+    rt.add_argument("--by", metavar="lane:HANDLE")
+    rt.set_defaults(func=cmd_retrigger)
+
+    ck = sub.add_parser("check", help="match text against .triggers.tsv; --hook reads a hook's JSON and replies")
+    ck.add_argument("--hook", choices=("stop", "pretooluse", "prompt", "session-start"),
+                    help="stop: block on last_assistant_message; pretooluse: deny a dm_send body; prompt: nudge on "
+                         "a repeated-correction cue; session-start: print ACTIVE-pm.md for a PM session. Without it, "
+                         "stdin is plain text and hits print (exit 1 on a hit)")
+    ck.add_argument("--scope", action="append", help="plain-text mode: only these scopes (default every trigger)")
+    ck.set_defaults(func=cmd_check)
+
+    ex = sub.add_parser("extract", help="incrementally extract transcript text into knowledge/.recall/ (gitignored)")
+    ex.add_argument("--project", action="append", metavar="KEY",
+                    help="<projects dir>/<KEY> to read; repeatable (default: the workspace's key and every key under "
+                         "it, so anchors, lanes and worktrees)")
+    ex.add_argument("--all-projects", action="store_true", help="every directory under the projects dir")
+    ex.add_argument("--projects-dir", type=Path, help="default $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects")
+    ex.add_argument("--quiet", action="store_true")
+    ex.set_defaults(func=cmd_extract)
+
+    rc = sub.add_parser("recall", help="lexical search: records first (deprecated last), then transcript extracts")
+    rc.add_argument("terms", help="words or \"quoted phrases\"; records rank by terms matched, transcripts need all")
+    rc.add_argument("--kind", action="append", choices=RECALL_KINDS, help="repeatable (default every kind)")
+    rc.add_argument("--since", metavar="YYYY-MM-DD", help="decisions decided and transcript lines written on or after")
+    rc.add_argument("--role", action="append", choices=("user", "assistant", "channel"),
+                    help="transcript lines from this role only; repeatable")
+    rc.add_argument("--limit", type=int, default=8, help="rows per section (default 8); output is capped at ~3K tokens")
+    rc.set_defaults(func=cmd_recall)
+
+    prefix = CFG.commit_prefix
+    c = sub.add_parser("commit", help="lint, then commit only the bundle (git commit -- knowledge/, never .recall/)"
+                       + (f" with a {prefix} subject" if prefix else "") + "; refuses outside a git repository")
+    c.add_argument("-m", "--message", required=True,
+                   help=f"subject; '{prefix} ' is prefixed when missing" if prefix else "subject")
+    c.set_defaults(func=cmd_commit)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    global CFG
+    # The parser's help names config values, so read --root and its config.json before building it.
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    known, _ = pre.parse_known_args(argv)
+    try:
+        CFG = Config.load(known.root)
+    except KnowledgeError as e:
+        print(f"knowledge: {e}", file=sys.stderr)
+        return 2
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except KnowledgeError as e:
+        print(f"knowledge: {e}", file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as e:
+        print(f"knowledge: {' '.join(e.cmd)} failed: {e.stderr.strip()}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

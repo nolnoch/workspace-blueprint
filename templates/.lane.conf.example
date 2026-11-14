@@ -1,0 +1,11 @@
+# Copy to $WORKSPACE_ROOT/.lane.conf (gitignored: per machine). Sourced by bin/lane.
+WS_REPO=workspace          # how `lane up NAME <repo>` names the workspace repo itself
+PM_HANDLE=pm               # the PM session's grayboard handle
+LANES_WINDOW=lanes         # tmux window lanes open in
+
+# Short aliases for product repos (sibling checkouts under $WORKSPACE_ROOT):
+ALIAS_be=backend
+ALIAS_fe=frontend
+# Default base ref per alias (else origin/HEAD, origin/main, main):
+BASE_be=origin/main
+BASE_fe=origin/dev

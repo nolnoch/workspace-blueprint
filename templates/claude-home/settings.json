@@ -1,0 +1,57 @@
+{
+  "env": {
+    "WORKSPACE_ROOT": "__WORKSPACE_ROOT__",
+    "CLAUDE_CODE_PLUGIN_DIRS": "__WORKSPACE_ROOT__/claude-home/mods/context-watch:__WORKSPACE_ROOT__/claude-home/mods/fresh-start",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"
+  },
+  "model": "__DEFAULT_MODEL__",
+  "permissions": {
+    "allow": [],
+    "ask": [],
+    "deny": []
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "clear|compact",
+        "hooks": [{ "type": "command", "command": "WORKSPACE_ROOT=__WORKSPACE_ROOT__ __WORKSPACE_ROOT__/hooks/inject-handoff.sh", "timeout": 10 }]
+      },
+      {
+        "matcher": "startup|resume|clear|fork",
+        "hooks": [{ "type": "command", "command": "__GRAYBOARD_BIN__ hook claude session-start", "timeout": 10 }]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [{ "type": "command", "command": "__WORKSPACE_ROOT__/bin/knowledge check --hook prompt", "timeout": 10 }]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "WORKSPACE_ROOT=__WORKSPACE_ROOT__ __WORKSPACE_ROOT__/hooks/guard.sh", "timeout": 10 }]
+      },
+      {
+        "matcher": "mcp__grayboard__dm_send",
+        "hooks": [{ "type": "command", "command": "__WORKSPACE_ROOT__/bin/knowledge check --hook pretooluse", "timeout": 10 }]
+      },
+      {
+        "matcher": "mcp__grayboard__.*",
+        "hooks": [{ "type": "command", "command": "__GRAYBOARD_BIN__ hook claude pre-tool-use", "timeout": 10 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "WORKSPACE_ROOT=__WORKSPACE_ROOT__ __WORKSPACE_ROOT__/hooks/intent-stall-guard.sh", "timeout": 10 }]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{ "type": "command", "command": "__WORKSPACE_ROOT__/bin/knowledge extract --quiet", "timeout": 60 }]
+      },
+      {
+        "hooks": [{ "type": "command", "command": "__GRAYBOARD_BIN__ hook claude session-end", "timeout": 10 }]
+      }
+    ]
+  }
+}

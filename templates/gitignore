@@ -1,0 +1,25 @@
+# Allowlist. The workspace repo is checked out as $WORKSPACE_ROOT, the parent of the product repos and of
+# loose per-machine files, so everything is ignored unless listed here. Product repos are independent clones,
+# never submodules.
+/*
+!/.gitignore
+!/CLAUDE.md
+!/README.md
+!/bin/
+!/hooks/
+!/checks/
+!/claude-home/
+!/knowledge/
+!/.lane.conf.example
+# The PM's project settings and digest procedure; the rest of .claude/ is per-machine session state.
+!/.claude/
+/.claude/*
+!/.claude/settings.json
+!/.claude/pm-digest.md
+
+# Session state never enters git.
+**/HANDOFF*.md
+# Transcript extracts for `knowledge recall` stay on the host.
+/knowledge/.recall/
+__pycache__/
+node_modules/

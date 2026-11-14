@@ -1,0 +1,24 @@
+# HANDOFF — <lane> lane (<scope>)
+
+**Bus handle `<handle>`. Report to `<pm-handle>`.**
+
+## START HERE (<date> ~<HH:MM>Z): <one-line state>
+
+**State:** <ticket/phase and where you are in it; last landed commit; uncommitted working-tree state>
+
+**Next, in order:**
+1. <immediate next action, concretely>
+2. <queued item>
+
+**Open threads:** <unresolved items, options if known, who owns cross-lane items>
+
+**Decisions made:** <only those the next session would otherwise reopen>
+
+**Facts:** <non-obvious things learned that the next step depends on; commands in play>
+
+**Working set:**
+- `path/to/file:120-180`: <the conclusion already reached about it>
+
+**Gotchas:** <traps hit this session that would recur>
+
+<!-- END CURRENT -->

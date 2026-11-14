@@ -1,0 +1,1 @@
+{ "name": "fresh-start", "version": "0.1.0", "description": "A tool the model calls after writing its handoff: runs /clear, then submits the resume prompt.", "types": "./types/index.d.ts" }

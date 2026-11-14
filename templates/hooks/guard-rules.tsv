@@ -1,0 +1,8 @@
+# verdict	tool-regex	input-regex	reason
+# Replace these examples with the human's own prod boundary (parameter PROD_BOUNDARY). Keep each to a realistic honest accident.
+ask	Bash	kubectl[^|;&]*--context[= ]+__PROD_KUBE_CONTEXT__[^|;&]*\b(apply|delete|patch|edit|scale|rollout|exec|set)\b	prod cluster write or exec: a person approves
+ask	Bash	\bterraform\b[^|;&]*\b(apply|destroy)\b	terraform apply/destroy can change real infrastructure
+ask	Bash	git[^|;&]*\bpush\b[^|;&]*\b(__PROD_BRANCH__)\b	push to the branch that deploys prod
+deny	Bash	git[^|;&]*(--no-verify|--no-gpg-sign)	never skip hooks or signing
+ask	Write|Edit	(^|/)\.(zshrc|bashrc|profile|zshenv|bash_profile)$	startup file: every future shell loads it
+ask	Write|Edit	/\.claude/settings(\.local)?\.json$	settings that can run commands in every session

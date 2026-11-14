@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# lane: start, stop and list Claude Code lanes, one git worktree and one tmux pane each.
+#
+#   lane up NAME REPO [--base REF] [--detach] [--model M] [--config-dir DIR] [--prompt TEXT] [--resume] [--no-launch]
+#   lane task LANE REPO TASK [--ref REF]
+#   lane down NAME [--force]
+#   lane ls
+#
+# Configuration: $WORKSPACE_ROOT (default ~/workspace) is the workspace repo checkout, the parent of
+# every product repo checkout. $WORKSPACE_ROOT/.lane.conf (optional, sourced) may set:
+#   WS_REPO=<name>          the name REPO uses for the workspace repo itself (default: workspace)
+#   PM_HANDLE=<handle>      the PM's bus handle (default: pm)
+#   LANES_WINDOW=<name>     the tmux window lanes open in (default: lanes)
+#   ALIAS_<short>=<dir>     REPO alias: ALIAS_be=backend makes `lane up x be` mean $WORKSPACE_ROOT/backend
+#   BASE_<short>=<ref>      default base ref for that alias (default origin/HEAD, else origin/main, else main)
+#
+# up: the lane runs in $WORKSPACE_ROOT/.lanes/REPO/NAME on branch worktree-NAME (reused if present, else made
+#   from --base), or detached at --base with --detach. The lane dir sits OUTSIDE every repo checkout, so walking
+#   up from it reaches the workspace CLAUDE.md and nothing else. Each run fast-forwards the repo's main checkout
+#   (the read-only anchor; it never holds work) and warns when it can't. It links untracked per-machine files
+#   (.env.local, .claude/settings.local.json) from the anchor. It launches `claude` with BUS_IDENTITY set to the
+#   lane's grayboard handle (<repo-short>-NAME, or NAME when it already starts with the short name) and the
+#   grayboard channel loaded, in a pane tagged @lane=NAME. --config-dir runs it on another account
+#   (CLAUDE_CONFIG_DIR). --no-launch makes the worktree and prints the launch command without tmux.
+# task: a side worktree for a lane's audit or bisect at .lanes/REPO/LANE.TASK, detached at --ref (default the
+#   lane's HEAD). The lane owns it.
+# down: sends /exit, but only when the lane wrote .claude/HANDOFF*.md in the last 20 minutes (--force skips).
+# ls: every pane tagged @lane, with its directory and command.
+set -euo pipefail
+
+WS=${WORKSPACE_ROOT:-$HOME/workspace}
+WS_REPO=workspace
+PM_HANDLE=pm
+LANES_WINDOW=lanes
+[[ -f $WS/.lane.conf ]] && source "$WS/.lane.conf"
+HANDOFF_MAX_AGE_MIN=20
+
+die() { printf 'lane: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'lane: warning: %s\n' "$*" >&2; }
+usage() { sed -n '4,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# resolve REPO (alias, dir name or WS_REPO) -> "short dir"
+resolve() {
+  local r=$1 v="ALIAS_$1"
+  if [[ $r == "$WS_REPO" ]]; then printf '%s %s\n' "$WS_REPO" "$WS_REPO"; return; fi
+  if [[ -n ${!v:-} ]]; then printf '%s %s\n' "$r" "${!v}"; return; fi
+  local k
+  for k in $(compgen -v ALIAS_ || true); do
+    if [[ ${!k} == "$r" ]]; then printf '%s %s\n' "${k#ALIAS_}" "$r"; return; fi
+  done
+  printf '%s %s\n' "$r" "$r"
+}
+repo_root() { if [[ $1 == "$WS_REPO" ]]; then printf '%s\n' "$WS"; else printf '%s\n' "$WS/$1"; fi; }
+lane_dir() { printf '%s\n' "$WS/.lanes/$1/$2"; }
+check_name() { [[ $2 =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$1: NAME must be lowercase letters, digits and dashes"; }
+handle_of() { local short=$1 name=$2; if [[ $name == "$short" || $name == "$short"-* ]]; then printf '%s\n' "$name"; else printf '%s-%s\n' "$short" "$name"; fi; }
+pane_of() { tmux list-panes -a -F '#{pane_id} #{@lane}' 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'; }
+
+default_base() {
+  local short=$1 root=$2 v="BASE_$1" ref
+  if [[ -n ${!v:-} ]]; then printf '%s\n' "${!v}"; return; fi
+  ref=$(git -C "$root" symbolic-ref --short -q refs/remotes/origin/HEAD || true)
+  if [[ -n $ref ]]; then printf '%s\n' "$ref"; return; fi
+  if git -C "$root" rev-parse -q --verify origin/main >/dev/null; then echo origin/main; else echo main; fi
+}
+
+ff_anchor() {
+  local root=$1
+  git -C "$root" remote get-url origin >/dev/null 2>&1 || return 0
+  git -C "$root" fetch -q origin || { warn "fetch failed in $root"; return 0; }
+  if [[ -n $(git -C "$root" status --porcelain) ]]; then warn "anchor $root has local changes; not fast-forwarded (it should hold no work)"; return 0; fi
+  git -C "$root" merge -q --ff-only '@{u}' 2>/dev/null || warn "anchor $root can't fast-forward to its upstream"
+}
+
+link_untracked() {
+  local root=$1 dir=$2 f
+  for f in .env.local .claude/settings.local.json; do
+    [[ -e $root/$f && ! -e $dir/$f ]] || continue
+    git -C "$root" ls-files --error-unmatch "$f" >/dev/null 2>&1 && continue
+    mkdir -p "$(dirname "$dir/$f")"
+    ln -s "$root/$f" "$dir/$f"
+  done
+}
+
+ensure_worktree() {
+  local root=$1 dir=$2 name=$3 base=$4 detach=$5
+  if [[ -d $dir ]]; then
+    git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || die "up: $dir exists but isn't a worktree"
+    return
+  fi
+  mkdir -p "$(dirname "$dir")"
+  if (( detach )); then
+    git -C "$root" worktree add -q --detach "$dir" "$base"
+  elif git -C "$root" rev-parse -q --verify "refs/heads/worktree-$name" >/dev/null; then
+    git -C "$root" worktree add -q "$dir" "worktree-$name"
+  else
+    git -C "$root" worktree add -q -b "worktree-$name" "$dir" "$base"
+  fi
+}
+
+cmd_up() {
+  local name=${1:-} repo=${2:-}; [[ -n $name && -n $repo ]] || usage; shift 2
+  local base="" detach=0 model="" cfg="" prompt="" resume=0 launch=1
+  while (( $# )); do
+    case $1 in
+      --base) base=${2:?}; shift ;;
+      --detach) detach=1 ;;
+      --model) model=${2:?}; shift ;;
+      --config-dir) cfg=${2:?}; shift ;;
+      --prompt) prompt=${2:?}; shift ;;
+      --resume) resume=1 ;;
+      --no-launch) launch=0 ;;
+      *) die "up: unknown option $1" ;;
+    esac
+    shift
+  done
+  check_name up "$name"
+  local short dirname; read -r short dirname < <(resolve "$repo")
+  local root; root=$(repo_root "$dirname")
+  [[ -e $root/.git ]] || die "up: $root is not a repo checkout"
+  local handle; handle=$(handle_of "$short" "$name")
+  (( ${#handle} <= 32 )) || die "up: handle $handle is over grayboard's 32 characters"
+  [[ $dirname == "$WS_REPO" ]] || ff_anchor "$root"
+  [[ -n $base ]] || base=$(default_base "$short" "$root")
+  local dir; dir=$(lane_dir "$dirname" "$name")
+  ensure_worktree "$root" "$dir" "$name" "$base" "$detach"
+  link_untracked "$root" "$dir"
+
+  local -a cmd=(env "BUS_IDENTITY=$handle")
+  [[ -n $cfg ]] && cmd+=("CLAUDE_CONFIG_DIR=$cfg")
+  cmd+=(claude --dangerously-load-development-channels server:grayboard)
+  if (( resume )); then
+    cmd+=(--continue)
+  else
+    [[ -n $prompt ]] || prompt="You are the $name lane (bus handle $handle). Run dm_inbox: a dispatch from $PM_HANDLE, if there, sets your work. Without one, work the queue in your .claude/HANDOFF.md CURRENT section."
+    cmd+=(-n "$name")
+  fi
+  [[ -n $model ]] && cmd+=(--model "$model")
+  [[ -n $prompt ]] && cmd+=("$prompt")
+  local line; line="cd $(printf '%q' "$dir") && $(printf '%q ' "${cmd[@]}")"
+
+  if (( ! launch )); then
+    printf 'lane %s: worktree %s, handle %s\nlaunch: %s\n' "$name" "$dir" "$handle" "$line"
+    return
+  fi
+  command -v tmux >/dev/null || die "up: tmux not found (use --no-launch)"
+  local pane; pane=$(pane_of "$name")
+  if [[ -n $pane && $(tmux display -p -t "$pane" '#{pane_current_command}') == claude ]]; then
+    die "up: pane $pane (@lane=$name) is still running claude"
+  fi
+  if [[ -z $pane ]]; then
+    local win; win=$(tmux list-windows -a -F '#{window_id} #{window_name}' 2>/dev/null | awk -v n="$LANES_WINDOW" '$2 == n {print $1; exit}')
+    if [[ -z $win ]]; then
+      pane=$(tmux new-window -d -n "$LANES_WINDOW" -c "$dir" -P -F '#{pane_id}')
+    else
+      pane=$(tmux split-window -d -t "$win" -c "$dir" -P -F '#{pane_id}')
+      tmux select-layout -t "$win" tiled
+    fi
+    tmux set-option -p -t "$pane" @lane "$name"
+  fi
+  tmux select-pane -t "$pane" -T "$name"
+  tmux send-keys -t "$pane" -l "$line"
+  tmux send-keys -t "$pane" Enter
+  printf 'lane %s: pane %s in %s, handle %s\n' "$name" "$pane" "$dir" "$handle"
+}
+
+cmd_task() {
+  local lane=${1:-} repo=${2:-} task=${3:-}; [[ -n $lane && -n $repo && -n $task ]] || usage; shift 3
+  local ref=""
+  while (( $# )); do case $1 in --ref) ref=${2:?}; shift ;; *) die "task: unknown option $1" ;; esac; shift; done
+  check_name task "$lane"; check_name task "$task"
+  local short dirname; read -r short dirname < <(resolve "$repo")
+  local root lanedir dir; root=$(repo_root "$dirname"); lanedir=$(lane_dir "$dirname" "$lane"); dir="$lanedir.$task"
+  [[ -d $lanedir ]] || die "task: no lane at $lanedir"
+  [[ -n $ref ]] || ref=$(git -C "$lanedir" rev-parse HEAD)
+  [[ -d $dir ]] || git -C "$root" worktree add -q --detach "$dir" "$ref"
+  link_untracked "$root" "$dir"
+  printf '%s\n' "$dir"
+}
+
+cmd_down() {
+  local name=${1:-} force=0; [[ -n $name ]] || usage
+  [[ ${2:-} == --force ]] && force=1
+  local pane; pane=$(pane_of "$name"); [[ -n $pane ]] || die "down: no pane tagged @lane=$name"
+  if (( ! force )); then
+    local dir; dir=$(tmux display -p -t "$pane" '#{pane_current_path}')
+    [[ -n $(find "$dir/.claude" -maxdepth 1 -name 'HANDOFF*.md' -mmin -"$HANDOFF_MAX_AGE_MIN" 2>/dev/null) ]] \
+      || die "down: $name has no HANDOFF*.md written in the last $HANDOFF_MAX_AGE_MIN min; ask it to wrap over the bus first (or --force)"
+  fi
+  tmux send-keys -t "$pane" -l "/exit"
+  tmux send-keys -t "$pane" Enter
+  printf 'lane %s: /exit sent to %s\n' "$name" "$pane"
+}
+
+cmd_ls() {
+  tmux list-panes -a -F '#{@lane}	#{pane_id}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null | awk -F'\t' '$1 != ""' || true
+}
+
+case ${1:-} in
+  up) shift; cmd_up "$@" ;;
+  task) shift; cmd_task "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  ls) shift; cmd_ls ;;
+  *) usage ;;
+esac

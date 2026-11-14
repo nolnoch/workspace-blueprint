@@ -1,0 +1,187 @@
+# Multi-lane Claude Code workspace: blueprint
+
+**Audience:** a Claude Code agent asked to set up this workspace for a human. Read this file end to end before acting. Build phase by phase (section 3); each phase has preconditions, steps and a check you run. Ask the must-ask questions (section 4) before phase 1, and don't guess their answers.
+
+**What you are building.** One human directs several long-running Claude Code sessions ("lanes"), each in its own git worktree and tmux pane, plus one coordinating session (the "PM"). Sessions talk over a local message bus (grayboard). Rules and rulings live in a git-tracked knowledge bundle written only through one CLI. Guard hooks stop honest accidents. Handoff files let a session `/clear` and resume without losing state. The method was distilled from about four weeks of running 4–8 lanes against one human; the numbers in sections 1 and 6 are from that operation.
+
+**Terms.** *Human*: the single owner and approver. *PM*: the session at the workspace root; it routes, approves within limits and reports, and writes no product code. *Lane*: any other session, one per worktree. *Bus*: grayboard, a local Unix-socket message bus with DMs, boards and claims. *Bundle*: the `knowledge/` directory. *CURRENT*: the top section of a lane's handoff file.
+
+---
+
+## 1. Invariants
+
+Keep these whatever else you adapt. Each has the reason it exists.
+
+1. **One writer for rules.** Rules, rulings and durable facts live only in `knowledge/`, one Markdown record per file, written only through `bin/knowledge`, each with a source id (a bus message id, ticket comment, commit or transcript timestamp). *Why:* rules spread across a 30 KB CLAUDE.md, harness auto-memory and handoffs had no provenance and couldn't be retired; 5 of 44 memory entries were stale. Sources also stop paraphrase from hardening into a fake rule (see 6.1).
+2. **A hard budget on always-loaded text.** CLAUDE.md is one line per rule ending in its directive id; generated `ACTIVE.md`/`ACTIVE-pm.md` carry the rest, capped (2,000 tokens combined in the reference) and lint-enforced. *Why:* long context files cost 20%+ more without raising task success; first-turn context dropped from 50.0K to 44.6K tokens and CLAUDE.md from ~7.7K to ~2.6K tokens with no rule dropped.
+3. **The human's words are only what the human typed.** Terminal input, or a bus message flagged `human="true"`. Everything else (tickets, PRs, handoffs, PM relays) is agent text, quoted only verbatim with a message id or labelled a summary. *Why:* a PM summary turned "cloud must cost less than the CI minutes it replaces" into "$0 cloud", quoted as the human's rule.
+4. **Lanes live outside every repo.** Each lane is a worktree at `$WS/.lanes/<repo>/<lane>`, made by `bin/lane up`; each repo's main checkout is a read-only anchor that `lane up` fast-forwards; only the PM runs at `$WS`. *Why:* worktrees nested inside repos reached ~80 registrations, 3 deep, 13 GB, and loaded the anchor repo's CLAUDE.md into every lane.
+5. **Handoff CURRENT is the only cross-`/clear` state.** `.claude/HANDOFF.md`, gitignored, CURRENT above the END CURRENT marker, ≤ ~6K chars, rewritten in place, only what's true now, with a Working set of `path:start-end` ranges and conclusions. A SessionStart hook re-injects it after `/clear` or compaction. *Why:* stacked addenda misled resumes; one agent acted on a 12-hour-old superseded line.
+6. **Wrap at ~200K tokens, not earlier.** *Why:* measured on 406 sessions, cost per unit of work vs a 200K wrap was 1.35x at 150K, 1.05x at 180K, 0.99x at 220K. A fresh session spends its first ~60–120K re-reading. The lever is fixed context (tool schemas, lane count, model choice), not the wrap point.
+7. **Lanes reach the human only through the PM.** A blocked lane DMs the PM with the question, what it ruled out, its recommendation and what the answer unblocks, then keeps working. Direct-to-human only for a prod go or break-glass, a security incident, a restart only the human can do, or a PM silence over 30 minutes. *Why:* watching every lane was unsustainable context switching for the human.
+8. **Proportional process.** Add a review, ask, freeze or ticket only when a step can't be undone, touches customer data or secrets, broadens IAM or spends money, and name the harm it prevents. Everything else runs and is reported in one line. *Why:* a five-step release packet with two reviewer passes was being run for a prod with no customers; six guard tickets merged in one day.
+9. **Guards target honest accidents, not crafted tricks.** Test them against commands a lane would plausibly write; an exotic bypass is a one-line note, never a ticket. *Why:* each exotic-bypass review round cost ~120K tokens; 19 open guard tickets and a third of a platform backlog were "agents guarding against agents".
+10. **Approvals are machine checks, not human stamps.** Never design an approval that assumes the human can vet a dense agent command; dialogs are friction. Put correctness in machine steps (a fresh reviewer agent, a match against an approved sha), and ask the human for intent in plain language. *Why:* the human had to click an apply prompt after already saying go; lanes stalled on prompts nobody watched.
+11. **No spend without the human.** Anything that costs money (API evals, cloud resources, LLM-driven tests) starts only after the human has a per-run and total estimate priced from a measured run. A lane that finds an automatic spend path turns it off on dev first, then reports. *Why:* dev evals spent $153 in two days on a $20 prepaid balance.
+12. **Never end a turn on a statement of intent.** Make the next tool call or name the blocker. *Why:* "I'll now do X" followed by stopping stalls unattended lanes; a Stop hook enforces it.
+13. **Transcripts stay on the box.** Set `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` globally; keep transcript extracts gitignored. *Why:* the survey uploads full transcripts and subagent logs; customer data will flow through them.
+
+---
+
+## 2. Components and contracts
+
+Layout (`$WS` = the workspace repo checkout; product repos are gitignored sibling clones inside it, never submodules):
+
+```
+$WS/                         workspace repo (allowlist .gitignore)
+  CLAUDE.md                  one-line rules, each ending [D-xxxx]; @knowledge/ACTIVE.md
+  knowledge/                 the bundle (directives/ decisions/ entities/ concepts/ + generated ACTIVE*.md, indexes)
+  bin/knowledge              the only writer of knowledge/
+  bin/lane                   lane up|task|down|ls
+  bin/bootstrap-grayboard.sh install + register the bus
+  hooks/                     guard.sh + guard-rules.tsv, inject-handoff.sh, intent-stall-guard.sh
+  checks/bus-dm-check.py     bus round-trip check
+  claude-home/               settings.json, CLAUDE.md, mods/, skills/ (symlinked into ~/.claude)
+  .claude/settings.json      PM-only: SessionStart loads ACTIVE-pm.md
+  .claude/pm-digest.md       PM digest procedure
+  .lane.conf                 per machine (gitignored); see .lane.conf.example
+  <product-repo>/            read-only anchor checkout
+  .lanes/<repo>/<lane>/      lane worktrees (gitignored)
+```
+
+| Component | Template | Contract |
+|---|---|---|
+| Knowledge CLI | `templates/bin/knowledge` | `add`, `supersede`, `deprecate`, `bump`, `retrigger`, `index`, `lint`, `recall`, `check --hook <event>`, `extract`, `commit`. Every directive and decision has a source; supersession sets both directions; never deletes (deprecate and link forward). `index` regenerates indexes and ACTIVE files and fails over budget. `check --hook session-start` prints ACTIVE-pm.md for the PM. Bundle root: `$KNOWLEDGE_ROOT`, else `<bin>/../knowledge`. |
+| Record types | `templates/knowledge/` | **Directive** (rule, why, apply-when, triggers, source). **Decision** (the human's verbatim ruling, context, effect, source, `decided_at`, optional `stale_after`). **Entity** (a durable fact about a service, lane or account). **Concept** (domain background, loaded on demand: index first, then the one concept). |
+| Lane script | `templates/bin/lane` | `lane up NAME REPO` makes `$WS/.lanes/REPO/NAME` on branch `worktree-NAME`, fast-forwards the anchor, links per-machine files, launches `claude` in a tmux pane tagged `@lane=NAME` with `BUS_IDENTITY=<short>-NAME`. `--no-launch` prints the command instead. `lane down` refuses unless the lane's handoff was written in the last 20 minutes. Config from `$WS/.lane.conf`. |
+| Bus | grayboard (install via `bin/bootstrap-grayboard.sh VERSION`) | Local Unix socket, no network listener. DMs (`dm_send`, `dm_inbox`), boards, claims (`claim_take`/`claim_release`). Registered as a user-scope stdio MCP server. Pushes don't survive `/clear`: run `dm_inbox` after one. Because there is no network listener, a peer's request carries the human's authority (invariant 7 still routes asks to the human through the PM). |
+| Guard | `templates/hooks/guard.sh` + `guard-rules.tsv` | PreToolUse on Bash/Write/Edit. Each TSV row is `verdict<TAB>tool-regex<TAB>input-regex<TAB>reason`; verdict `ask` or `deny`; the input regex matches the Bash command or the Write/Edit file path; first match wins; no match prints nothing. Every hit appends a JSON line to `~/.claude/guard-bounces/<date>.jsonl` for the PM's evening count. Needs `jq`. Rows apply in every directory; if the human also runs unrelated projects on this host, scope prod rows by the hook input's `cwd` (the reference does; its unrelated projects kept hitting prod prompts). |
+| Handoff | `templates/HANDOFF.md.template`, `hooks/inject-handoff.sh`, `claude-home/skills/handoff/` | The hook prints CURRENT (everything above the marker line, capped) on SessionStart `clear|compact`. The skill tells the agent when and how to rewrite it. |
+| Stall guard | `templates/hooks/intent-stall-guard.sh` | Stop hook: blocks a turn whose last text announces work without a tool call. |
+| Mods | `templates/claude-home/mods/context-watch`, `fresh-start` | context-watch adds a `[context-watch]` reminder to tool results past a token threshold. fresh-start exposes `fresh_start`, which runs `/clear` and submits a resume prompt, refusing a handoff older than 20 minutes. Loaded via `CLAUDE_CODE_PLUGIN_DIRS`. |
+| PM settings | `templates/.claude/settings.json`, `.claude/pm-digest.md` | Only the session at `$WS` loads these. Digests run on scheduled jobs inside the PM session. |
+
+**Who reads what at startup.** Every session: user `CLAUDE.md` (human prefs), workspace `CLAUDE.md` + `ACTIVE.md`, the repo's CLAUDE.md (lanes only, from the worktree), CURRENT via the hook after `/clear`. The PM additionally gets `ACTIVE-pm.md` from its SessionStart hook.
+
+---
+
+## 3. Build phases
+
+Run each phase's check before starting the next. `$WS` is the answer to P1; replace every `__PLACEHOLDER__` in templates as you copy them (`grep -rn '__[A-Z_]*__' $WS` must print nothing at the end of phase 6).
+
+### Phase 0: prerequisites
+- **Pre:** the must-ask answers (section 4).
+- **Steps:** confirm `git`, `tmux`, `claude`, `python3` (3.11+), `jq`, `gh` (for release lookup), `curl`, `sha256sum` exist.
+- **Check:** `for c in git tmux claude python3 jq gh curl sha256sum; do command -v $c >/dev/null || echo MISSING $c; done` prints nothing.
+
+### Phase 1: workspace repo
+- **Pre:** phase 0.
+- **Steps:** `git init $WS`; copy `templates/gitignore` to `$WS/.gitignore`, `templates/CLAUDE.md`, `templates/bin/`, `templates/hooks/`, `templates/checks/`, `templates/claude-home/`, `templates/.claude/`, `templates/.lane.conf.example`. Fill placeholders. Clone each product repo into `$WS/<name>` (they stay gitignored).
+- **Check:** `git -C $WS status --porcelain` lists only allowlisted paths; `git -C $WS check-ignore -q <product-repo>` succeeds for each product repo.
+
+### Phase 2: knowledge bundle
+- **Pre:** phase 1.
+- **Steps:** copy `templates/knowledge/` to `$WS/knowledge/`; edit `knowledge/config.json` (scopes, source-id kinds, approver handle). Migrate any existing rules: each becomes a directive with a source, and CLAUDE.md keeps one cited line per always-on rule. Record the human's rulings verbatim as decisions.
+- **Check:** `$WS/bin/knowledge add directive …` (one test rule with a source), then `$WS/bin/knowledge index` and `$WS/bin/knowledge lint` both exit 0, and `knowledge/ACTIVE.md` contains the new id. Run `$WS/bin/knowledge recall "<a word from it>"` and see it ranked first.
+
+### Phase 3: user-level Claude home
+- **Pre:** phase 2.
+- **Steps:** symlink `~/.claude/settings.json` → `$WS/claude-home/settings.json` and `~/.claude/CLAUDE.md` → `$WS/claude-home/CLAUDE.md`, and `~/.claude/skills/handoff` → `$WS/claude-home/skills/handoff`. Back up any existing file first; never overwrite a file you haven't read. Edit the targets in place from then on (never `mv`, `cp` or `sed -i` onto a symlink: that silently forks the live copy).
+- **Check:** `readlink ~/.claude/settings.json` prints the repo path; `python3 -c 'import json,sys; json.load(open(sys.argv[1]))' ~/.claude/settings.json` exits 0; `claude plugin test $WS/claude-home/mods/context-watch` and `…/fresh-start` pass.
+
+### Phase 4: bus
+- **Pre:** phase 3.
+- **Steps:** look up the latest grayboard release (`gh release list -R nolnoch/grayboard -L 1`); run `$WS/bin/bootstrap-grayboard.sh <tag>`. Put the binary's absolute path into `__GRAYBOARD_BIN__` in settings.json.
+- **Check:** `python3 $WS/checks/bus-dm-check.py` ends with an `OK:` line: two processes bind handles, one DMs the other, the other reads it from `dm_inbox`. Run it with `CLAUDE*`/`BUS_*` variables stripped from the environment, or it inherits the calling session's identity.
+
+### Phase 5: guards and hooks
+- **Pre:** phase 3.
+- **Steps:** edit `hooks/guard-rules.tsv` for this human's dangerous shapes (prod contexts, force pushes, secrets paths). Keep rows few and aimed at plausible accidents (invariant 9).
+- **Check:** pipe a PreToolUse JSON for a command a row should catch into `hooks/guard.sh` and see the `ask`/`deny` decision on stdout plus a new line in `~/.claude/guard-bounces/<date>.jsonl`; pipe a harmless command and see no decision. E.g. `printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git push --force origin main"},"cwd":"'$WS'"}' | WORKSPACE_ROOT=$WS $WS/hooks/guard.sh`.
+
+### Phase 6: lanes and the PM
+- **Pre:** phases 2, 4, 5.
+- **Steps:** write `$WS/.lane.conf` from the example (aliases, PM handle). Start the PM: `cd $WS && BUS_IDENTITY=<pm-handle> claude` (in tmux). Start a lane: `$WS/bin/lane up <name> <repo>`. Set up the PM's digest jobs from `.claude/pm-digest.md`.
+- **Check:** `$WS/bin/lane up smoke <repo> --no-launch` creates `$WS/.lanes/<repo>/smoke` on branch `worktree-smoke` and prints a launch command containing `BUS_IDENTITY=`; `git -C $WS/<repo> worktree list` shows it. Then a lane↔PM DM: the lane `dm_send`s the PM and the PM sees it in `dm_inbox`. Clean up with `git -C $WS/<repo> worktree remove $WS/.lanes/<repo>/smoke`.
+
+### Phase 7: operate
+- Measure a baseline before tuning anything: first-turn context tokens, re-reads after resume, repeated corrections per 100 human messages.
+- Trial knowledge trigger hooks in log-only mode first (see 6.14).
+
+---
+
+## 4. Parameters and must-ask questions
+
+| Parameter | Placeholder | Example | Notes |
+|---|---|---|---|
+| Workspace root | `__WORKSPACE_ROOT__` | `~/acme` (absolute path) | Must be absolute in settings and hooks. |
+| Org name | `__ORG__` | Acme | Used in CLAUDE.md title. |
+| Human's name / bus handle | `__HUMAN__`, `__HUMAN_HANDLE__` | Sam / `sam` | Bus handle used for direct-to-human DMs. |
+| PM bus handle | `__PM_HANDLE__` | `pm` | Also `PM_HANDLE` in `.lane.conf`. |
+| Product repos and aliases | `.lane.conf` `ALIAS_*`, `BASE_*` | `ALIAS_be=backend` | Base ref per repo. |
+| Default model | `__DEFAULT_MODEL__` | the current Opus id | Look up current ids; don't use one from memory. |
+| Model policy | `__MODEL_POLICY__` | top model for design only; Opus for mechanical work | Section 6.8. |
+| Wrap point | `__WRAP_TOKENS__` | 200K | Invariant 6. |
+| Grayboard binary | `__GRAYBOARD_BIN__` | `~/.local/bin/grayboard` (absolute) | Version looked up live. |
+| Prod boundary | `__PROD_KUBE_CONTEXT__`, `__PROD_BRANCH__` in `guard-rules.tsv` | `prod-eks`, `main` | Must-ask 3; delete rows that don't apply. |
+| Shell | `__SHELL__` | zsh | Affects quoting guidance. |
+| Human background | `__BACKGROUND__` | "20 years backend Java; new to K8s" | Drives explanation style. |
+| Tracker | `__TRACKER__` | Jira project ENG | For the PM digest. |
+| Digest times | `__DIGEST_TIMES__` | 08:00, 18:00 local | |
+| Accounts | `lane up --config-dir` | `~/.claude-acct2` | Only if the human has more than one plan account. |
+
+**Must-ask (ask the human; don't infer):**
+1. Where is the workspace root, and which product repos (with remotes) go in it?
+2. What may lanes push, and which branches deploy where, per repo? (Goes in each repo's own CLAUDE.md.)
+3. What is prod, and how does a change reach it? Which commands touch it? (Drives guard rows and tier 3.)
+4. What is the spend policy: any standing grant the PM may use, with a cap?
+5. Which model drives design work, and which does mechanical work? How many plan accounts?
+6. How does the human want to be reached for decisions (bus DM handle, Slack, both), and when are digests useful?
+7. Background and preferences for the user CLAUDE.md: what they know deeply, what they're new to, shell.
+
+---
+
+## 5. Adapt vs keep
+
+| Keep as-is (method) | Adapt (values) |
+|---|---|
+| Invariants 1–13 | Paths, handles, repo aliases, account dirs |
+| Knowledge record types, CLI-only writes, mandatory sources, never-delete, budgeted ACTIVE files | Scope names, source-id kinds, budget size, approver handle in `config.json` |
+| Lane layout outside repos; anchors read-only; PM alone at root | Which repos exist; base branches |
+| Handoff CURRENT format and ≤ ~6K cap; wrap band 180–220K | Exact wrap number if the model's window differs; re-measure |
+| Routing through the PM; standalone decision asks (context, options, tradeoffs, recommendation) | Channel the human reads (bus, Slack) |
+| Proportional process; tiered approvals (dev/reversible none, prod-via-CI PM, irreversible/IAM/spend human) | What counts as prod, the release checklist items |
+| Guards for honest accidents; bounce log; FP fix tickets to the guard owner | Guard rows themselves |
+| Filing bar: a ticket names who gets hurt, the failure and likelihood | Tracker, buckets, priority labels, work order |
+| No-spend-without-estimate; turn off automatic spend paths first | Caps, grants, thresholds |
+| Measure before optimizing; trials get a scheduled readout | Which metrics |
+
+Don't import the reference workspace's product rules (its domain, customers, buckets, North Star, people) as method. They are rulings for one company.
+
+---
+
+## 6. Anti-patterns, each tied to its incident
+
+1. **Paraphrase hardening into the human's rule.** A summary became "$0 cloud" and was cited as policy; a second assistant posting through the human's account was taken as the human's go; an agent-written ban was later found "never the human's wording". *Instead:* invariant 3; decision records quote verbatim with a source id.
+2. **Wrapping early to save re-read cost.** Proposed three times; measured 1.35x cost per unit of work at 150K vs 200K. *Instead:* invariant 6.
+3. **Layered handoffs.** Stale lines in a growing log misled resumes; rules piled up in handoffs. *Instead:* invariant 5.
+4. **Guards hardened against crafted tricks.** ~120K tokens per exotic-bypass round; a third of the platform backlog was agents guarding agents. *Instead:* invariant 9.
+5. **Ceremony on reversible steps.** Multi-pass release packets with no customers in prod. *Instead:* invariant 8; a reversible release with a tested rollback is approved on its checklist alone.
+6. **Building protection for the agents' own process.** A lane asked the human for a break-glass session to protect internal logs nobody threatened. *Instead:* audit and provenance go into the product; agent-process records only after a real incident.
+7. **"File every finding."** 1,164 tickets created vs 613 closed in three weeks; open count 505 → 669 in 3 days. *Instead:* a ticket names who gets hurt, the concrete failure and its likelihood; anything else is one line on the current ticket.
+8. **Expensive model everywhere.** Advisor-style review calls re-read ~150K tokens at top-model prices (~$1.90 each); 109 calls in ~10 h were a third of all spend. Close audits on the top model cost 2.3x for no more blockers found; a 33-finding side-by-side matched on every verdict at 2.0x the cost. *Instead:* top model for design drafting and open research only; Opus for audits, verification and mechanical work; pass the subagent model explicitly.
+9. **Polling and pushing to iterate.** Wait loops and CI-status polls burned measurable tokens; CI overage ran ~2,120 runner-minutes a day. *Instead:* background commands, notifications and monitors with deadlines; iterate locally and read live state.
+10. **Shell-quoted prose and variable-path scripts.** A heredoc handoff write broke under zsh and fell back to a human prompt; `bash $VAR/x.sh` loops stalled the PM pane. *Instead:* write prose with the Write tool and splice with a small script run by literal absolute path, one per call.
+11. **Interactive prompts through `!`.** `read -rsp` got EOF under a no-TTY bang command and blanked an API token mid-release. *Instead:* have the human put the literal value in the command or edit the file in their own shell; back up first, verify after.
+12. **Subagents hanging on guard prompts.** A subagent's prompt queues in the parent's pane, which nobody watches: two review rounds (12 agents, 2+ hours) died that way. *Instead:* every reviewer brief carries an inline command-hygiene block (scripts written with Write and run by absolute path, no `cd`, no `$var` paths, no heredoc interpreters, no `bash -c` probes); check for transcripts idle over 10 minutes on a tool call.
+13. **Re-creating scheduled jobs on every resume.** Eight digest crons piled up; a duplicate digest fired 30 minutes after the real one. Monitors armed twice fire twice; un-re-armed ones die silently. *Instead:* list existing jobs and running monitor scripts before arming.
+14. **Hard hooks for nuanced rules.** A hook that denied `fresh_start` in any reply turn was added and removed the same day. Regex trigger hooks on rules fired false positives about half the time (agents quoting their own rules) and didn't reduce repeats. *Instead:* hard hooks only for mechanical facts (stall-on-intent, DMs to the human); trial rule triggers in log-only mode with a scheduled readout.
+15. **`claude --resume <name>` from scripts.** Opens an interactive picker and hangs the pane; two lanes stuck in a day. *Instead:* relaunch plain; state is in the handoff.
+16. **Nested in-repo worktrees.** See invariant 4.
+17. **Unlabelled PM declines.** A lane sat parked 2 hours believing a PM decline was the human's. *Instead:* PM declines start with a fixed prefix naming the PM.
+18. **Pointing the human at a terminal or a bare id.** The terminal was wiped by the next `/clear`; the human can't see bus message ids. *Instead:* every decision ask stands alone (context, options, tradeoffs, recommendation); name threads by topic and date.
+19. **Burying alerts in digests.** An account-recovery alert sat as the last digest line under "no open decisions". *Instead:* a possible security event gets its own immediate message.
+20. **Human-speed estimates.** A 3–4 day estimate landed in under an hour. *Instead:* price steps from measured loop times; separate machine, lane and human time.
+21. **Priority without an owner.** A top-priority cost fix sat on a local branch across a wrap, mislabelled "parked", and cost "hundreds of dollars". *Instead:* every priority item keeps a named owning lane with a claim until its effect is measured; the PM re-dispatches unowned items each digest.
+22. **Uncapped LLM spend paths.** $153 in two days of evals; an org allowance used up in ~2 days; a daily LLM cron nobody read. *Instead:* invariant 11.
+23. **Unscheduled trials.** A tooling trial's readout was never delivered; a later check found zero uses. *Instead:* every trial names its metric and readout date up front.
