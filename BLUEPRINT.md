@@ -48,6 +48,7 @@ $WS/                         workspace repo (allowlist .gitignore)
   .lane.conf                 per machine (gitignored); see .lane.conf.example
   <product-repo>/            read-only anchor checkout
   .lanes/<repo>/<lane>/      lane worktrees (gitignored)
+  infra/devbox/              optional: the host's Terraform root (phase H); state never committed
 ```
 
 | Component | Template | Contract |
@@ -60,6 +61,7 @@ $WS/                         workspace repo (allowlist .gitignore)
 | Handoff | `templates/HANDOFF.md.template`, `hooks/inject-handoff.sh`, `claude-home/skills/handoff/` | The hook prints CURRENT (everything above the marker line, capped) on SessionStart `clear|compact`. The skill tells the agent when and how to rewrite it. |
 | Stall guard | `templates/hooks/intent-stall-guard.sh` | Stop hook: blocks a turn whose last text announces work without a tool call. |
 | Mods | `templates/claude-home/mods/context-watch`, `fresh-start` | context-watch adds a `[context-watch]` reminder to tool results past a token threshold. fresh-start exposes `fresh_start`, which runs `/clear` and submits a resume prompt, refusing a handoff older than 20 minutes. Loaded via `CLAUDE_CODE_PLUGIN_DIRS`. |
+| Host (optional) | `templates/devbox/aws/` | Terraform module for one EC2 host per human: Session Manager only, no ingress; instance role assumes a lane role whose policy the org supplies (`lane_policy_json`, `lane_managed_policy_arns`); `network` attaches to an existing subnet or creates a one-AZ VPC (`egress` `public_ip` or `nat`); idle stop via a published metric and a CloudWatch stop action; DLM snapshots. Outputs `aws_config`, `ssh_config`, `operator_policy_json`, `lane_role_arn`, `security_group_id`. Phase H. |
 | PM settings | `templates/.claude/settings.json`, `.claude/pm-digest.md` | Only the session at `$WS` loads these. Digests run on scheduled jobs inside the PM session. |
 
 **Who reads what at startup.** Every session: user `CLAUDE.md` (human prefs), workspace `CLAUDE.md` + `ACTIVE.md`, the repo's CLAUDE.md (lanes only, from the worktree), CURRENT via the hook after `/clear`. The PM additionally gets `ACTIVE-pm.md` from its SessionStart hook.
@@ -69,6 +71,33 @@ $WS/                         workspace repo (allowlist .gitignore)
 ## 3. Build phases
 
 Run each phase's check before starting the next. `$WS` is the answer to must-ask 1 (an absolute path). Replace placeholders (`__NAME__`, listed with their files in section 4) as you copy; `git -C $WS grep -nE '__[A-Z][A-Z_]*__'` must print nothing at the end of phase 6.
+
+If the workspace will run on a cloud host (must-ask 8), run phase H first, from the human's own machine; phases 0–7 then run on the host.
+
+### Phase H: host (AWS)
+
+One EC2 instance per human, reached only through AWS Systems Manager Session Manager, running every lane and the PM. The reference module is `templates/devbox/aws/`; its two examples are `examples/new-network` (an account with nothing to join) and `examples/existing-subnet` (beside existing infrastructure, with a cluster grant made in the calling root). It has been planned against a live account on provider 6.75.0, never applied from this repo; the design it generalizes has run daily on the reference host since October 2026.
+
+**What the host must be, and why:**
+- **No inbound access.** The security group has no ingress rules and the box needs no public port. Shells use `aws ssm start-session`; SSH (editor remotes, scp) tunnels through the `AWS-StartSSHSession` document from an `~/.ssh/config` ProxyCommand (module output `ssh_config`). Every session is authenticated by the operator's AWS identity and logged in CloudTrail. The box still needs outbound internet (packages, git, the model API, the AWS APIs, the SSM agent): a NAT route, or a public IPv4 address with zero ingress.
+- **Two roles.** The instance role holds only what the host needs (`AmazonSSMManagedInstanceCore`, `PutMetricData` scoped to its own namespace) plus `sts:AssumeRole` on the lane role. The lane role trusts only the instance role and carries the org's lane read policy. Lanes use it through an `~/.aws/config` profile with `credential_source = Ec2InstanceMetadata` (output `aws_config`), so CloudTrail names the lane role, never a person, and a session lasts at most 1 h (role chaining; the CLI refreshes it). Grants outside IAM (a Kubernetes access entry, a security group rule on a private API endpoint) go in the calling root against outputs `lane_role_arn` and `security_group_id`.
+- **IMDS hop limit 1, tokens required.** A container on a bridge network can't reach instance credentials, so it can't become the lane role. Host processes and `--network host` containers still can; don't run untrusted images that way.
+- **Idle stop.** A one-minute timer on the box publishes `Idle`; a CloudWatch alarm stops the instance when it reads 1. Idle means: no Session Manager or SSH session, no 5-minute CPU average at or above 2%, and uptime, each for 2 h (all tunable). A second alarm fires when the box runs but the publisher is silent, since then nothing stops it. A stopped box bills only for its volume.
+- **Overnight stop is a procedure, not a timer.** The PM winds lanes down at the human's evening boundary (each lane rewrites CURRENT and releases claims), then runs `sudo shutdown -h +15` on the box (cancel: `sudo shutdown -c`); the instance's shutdown behaviour is stop, so the volume stays. The human starts the box in the morning (`aws ec2 start-instances --instance-ids <id>`) and the PM brings lanes back. Idle stop is the backstop when nobody winds down. A scheduled hard stop would kill working lanes with no handoff; the module has none.
+- **Termination protection on, AMI changes ignored.** The root volume is the workspace. A Canonical AMI refresh must never plan a replacement; OS updates happen on the box with apt. Daily DLM snapshots, 7 kept by default.
+
+**Sizing (measured on the reference host; prices us-east-1 on-demand Linux, looked up 2026-12-04; look them up again).** About one vCPU and 2 GiB per concurrently busy lane, plus room for builds and tests. Four lanes on 4 vCPU / 16 GiB were CPU-bound (load 4.9, 9 GiB free). Six lanes on 8 vCPU / 32 GiB, measured over 8 days: on 6 days the box ran above 50% of 8 vCPU for 2–10 h, p95 busy 57–81%, 1-minute load peaks of 14–18. So: up to 3 lanes on 4 vCPU (`m8i.xlarge`, $0.2117/h), 4–6 lanes on 8 vCPU (`m8i.2xlarge`, $0.4234/h). Graviton (`m8g.xlarge` $0.1795/h, `m8g.2xlarge` $0.3590/h; set `architecture = "arm64"`) is ~15% cheaper if every tool and image the lanes use ships arm64. Storage: gp3 $0.08/GB-month (150 GB, the default, is $12/month, billed while stopped). Egress: a public IPv4 address is $0.005/h while running; a NAT gateway is $0.045/h (~$33/month, always on) plus $0.045/GB and its own address. At 13 h/day, 30 days: `m8i.xlarge` ~$83, `m8i.2xlarge` ~$165, plus storage and egress. Measure CPU (sysstat) for a week before resizing; a type change is a stop/start, not a rebuild.
+
+- **Pre:** answers to must-ask 8 (all of it). The human has admin credentials in the target account on their own machine.
+- **Steps:**
+  1. On the human's machine, confirm `aws` (v2), the `session-manager-plugin` and `terraform` (look up the current release; 1.10 or later), and that `aws sts get-caller-identity` prints the intended account.
+  2. Copy `templates/devbox/aws/` (without `examples/`) to `<root dir>/modules/devbox/` and the chosen example's `main.tf` to `<root dir>/main.tf`; set its `source = "./modules/devbox"`. `<root dir>` is must-ask 8.7's answer (default: `$WS/infra/devbox/`, committed after phase 1; `templates/gitignore` allowlists `infra/` and ignores state). Look up the latest AWS provider (`curl -s https://registry.terraform.io/v1/providers/hashicorp/aws | jq -r .version`) and pin `~> <major>.<minor>` in the root; the module accepts `>= 6.0, < 7.0`.
+  3. Fill the root from the must-ask answers: region, `name` (unique per box in the account), `instance_type` and `architecture`, `network`, `lane_policy_json` and `lane_managed_policy_arns`, `ssh_public_keys`, `idle_stop`, `alarm_sns_topic_arn`, `snapshots`, the backend, and any grants outside IAM. Write the lane policy as a short list of statements, each a read the lanes need, scoped to named resources where the service allows; widen it later on evidence (an AccessDenied in CloudTrail), never in advance. Never give the lane role write access to IAM, secrets that aren't the lanes' own, or a production datastore.
+  4. `terraform init`, `terraform plan`. Show the human the plan's resource list and a monthly estimate from the sizing prices above (instance hours at their expected hours a day, storage, egress). Apply only on their go (invariant 11; it also creates IAM roles). The human runs `terraform apply`, or tells you to.
+  5. Attach output `operator_policy_json` to the principal of each person who operates the box (must-ask 8.6). It is IAM: the human decides who gets it.
+  6. Connect: `aws ssm start-session --target <instance_id>` (the Ubuntu AMI ships the SSM agent). Create the human's login user, append output `aws_config` to that user's `~/.aws/config`, and put `export AWS_PROFILE=lane` in their shell profile. If `ssh_public_keys` is set, copy the AMI default user's `~/.ssh/authorized_keys` to the new user, and append output `ssh_config` (with `User` and `IdentityFile` filled) to the human's `~/.ssh/config`.
+  7. Continue with phase 0 on the box.
+- **Check:** on the box, as the human's user, `aws sts get-caller-identity` prints an `assumed-role/<lane role>/…` ARN. `aws ec2 describe-security-groups --group-ids <security_group_id> --query 'SecurityGroups[0].IpPermissions'` prints `[]`. `sudo env $(cat /etc/<name>-idle.env) STATE_DIRECTORY=/var/lib/<name>-idle /usr/bin/python3 /usr/local/libexec/<name>-idle --explain` prints `idle=0` with `ssm_session_workers` of at least 1 (the SSM association installs it within minutes of the first boot; `aws ssm describe-association-executions` shows it). If Docker is installed: `docker run --rm curlimages/curl -s -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60'` prints nothing and exits non-zero (IMDS unreachable from a bridged container). The alarm `<name>-idle-stop` is `OK` or `INSUFFICIENT_DATA`, never `ALARM`, while someone is connected.
 
 ### Phase 0: prerequisites
 - **Pre:** the must-ask answers (section 4).
@@ -142,6 +171,15 @@ Run each phase's check before starting the next. `$WS` is the answer to must-ask
 5. Which model drives design work, and which does mechanical work? How many plan accounts?
 6. How does the human want to be reached for decisions (bus DM handle, Slack, both), when are digests useful, and which tracker holds the work (`__TRACKER__`; with none, delete digest step 3 and renumber the rest)?
 7. Background and preferences for the user CLAUDE.md: what they know deeply, what they're new to, shell.
+8. Does the workspace run on a cloud host? If yes (phase H), also ask:
+   1. Which AWS account (a dedicated one, or an existing one the human administers), and does the human have admin credentials for it on their machine?
+   2. Which region? (Near the human; check the instance type is offered there.)
+   3. Network: attach to an existing subnet (which one, and does it have a NAT route?) or create a VPC; if created, public IPv4 with no ingress (cheaper) or private behind NAT (no public address; ~$33/month more)? Does org policy forbid public addresses?
+   4. Lane read policy: which AWS reads do lanes need (logs, cluster metadata, container registry pulls, their own test secrets)? Metadata-wide `ViewOnlyAccess`, yes or no? Any grants outside IAM (a cluster access entry, a database user)? What must lanes never touch?
+   5. Size and hours: how many lanes at once, roughly how many hours a day, amd64 or arm64; the monthly estimate goes back to the human before apply.
+   6. Who operates the box (which IAM users or roles get `operator_policy_json`), and do they want SSH (keys) or Session Manager shells only?
+   7. Where do the Terraform root and its state live (`$WS/infra/devbox` with local state for one operator, an S3 backend with `use_lockfile` for more), and who runs applies?
+   8. Idle stop threshold (default 2 h), the evening wind-down time, snapshot retention (default 7 days), and an SNS topic or email for the silent-publisher alarm.
 
 ---
 
@@ -159,6 +197,7 @@ Run each phase's check before starting the next. `$WS` is the answer to must-ask
 | Filing bar: a ticket names who gets hurt, the failure and likelihood | Tracker, buckets, priority labels, work order |
 | No-spend-without-estimate; turn off automatic spend paths first | Caps, grants, thresholds |
 | Measure before optimizing; trials get a scheduled readout | Which metrics |
+| Host: no ingress, Session Manager only; instance role → lane role; IMDS hop 1; idle stop on sessions and CPU together; wind-down then stop | Account, region, network, instance size, lane read policy, idle threshold |
 
 Don't import the reference workspace's product rules (its domain, customers, buckets, North Star, people) as method. They are rulings for one company.
 
@@ -189,3 +228,4 @@ Don't import the reference workspace's product rules (its domain, customers, buc
 21. **Priority without an owner.** A top-priority cost fix sat on a local branch across a wrap, mislabelled "parked", and cost "hundreds of dollars". *Instead:* every priority item keeps a named owning lane with a claim until its effect is measured; the PM re-dispatches unowned items each digest.
 22. **Uncapped LLM spend paths.** $153 in two days of evals; an org allowance used up in ~2 days; a daily LLM cron nobody read. *Instead:* invariant 11.
 23. **Unscheduled trials.** A tooling trial's readout was never delivered; a later check found zero uses. *Instead:* every trial names its metric and readout date up front.
+24. **Idle stop on CPU alone.** It stopped the host under an attached, working human (an idle shell and an empty box both sit near 1% CPU), and its window still held the previous run's idle datapoints after a quick restart. *Instead:* the box publishes idle only after no session, no busy CPU and enough uptime, all for the whole window; CloudWatch does the stop.

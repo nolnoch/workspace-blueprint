@@ -1,0 +1,22 @@
+#!/bin/bash
+# Run as root by the ${unit} SSM association. Idempotent: it rewrites the files and re-enables
+# the timer on every run.
+set -eu
+
+if ! dpkg -s python3-boto3 >/dev/null 2>&1; then
+  apt-get -o DPkg::Lock::Timeout=300 update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq python3-boto3
+fi
+
+install -d -m 0755 /usr/local/libexec
+echo '${publisher_b64}' | base64 -d > /usr/local/libexec/${unit}
+chmod 0755 /usr/local/libexec/${unit}
+echo '${env_b64}' | base64 -d > /etc/${unit}.env
+echo '${service_b64}' | base64 -d > /etc/systemd/system/${unit}.service
+echo '${timer_b64}' | base64 -d > /etc/systemd/system/${unit}.timer
+
+systemctl daemon-reload
+systemctl enable --now ${unit}.timer
+systemctl start ${unit}.service
+# The decision line with the unit's own settings and state; run the same by hand to see why the box is or isn't idle.
+env $(cat /etc/${unit}.env) STATE_DIRECTORY=/var/lib/${unit} /usr/bin/python3 /usr/local/libexec/${unit} --explain

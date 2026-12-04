@@ -1,6 +1,6 @@
 # Reference implementation map
 
-Each pattern in BLUEPRINT.md, and the file in the reference workspace repo (`remedai-llc/remedai-workspace`, paths from its root) that shows it in production use. The templates here are generalized from these; read the reference when a template leaves a question open. The reference's product rules (its domain, people, buckets, tickets) are not method; see BLUEPRINT.md section 5.
+Each pattern in BLUEPRINT.md, and the file in the reference workspace repo (paths from its root) that shows it in production use. The reference repo is private: use this map only if the human has given you a checkout of it, and otherwise work from the templates alone; they are complete without it. The templates here are generalized from these; read the reference when a template leaves a question open. The reference's product rules (its domain, people, buckets, tickets) are not method; see BLUEPRINT.md section 5.
 
 | Pattern | Template here | Reference file | What to look at |
 |---|---|---|---|
@@ -24,4 +24,5 @@ Each pattern in BLUEPRINT.md, and the file in the reference workspace repo (`rem
 | Handoff skill | `templates/claude-home/skills/handoff/SKILL.md` | `claude-home/skills/handoff/SKILL.md` | When to rewrite, layout, marker rules, archive. |
 | Ticket lifecycle (audit, close) | (not templated) | `claude-home/skills/audit-spec/`, `claude-home/skills/close-spec/`, `claude-home/skills/lifecycle-profile.md` | Isolated-auditor close review, acceptance re-read, deferrals named. |
 | Model-spend measurement | BLUEPRINT §6.8 | `claude-home/docs/usage/2026-11-02-model-spend/` | How the cost numbers were measured from transcripts. |
+| Host (AWS) | `templates/devbox/aws/`, BLUEPRINT phase H | (in one of the reference's product repos, not the workspace repo) | The module is that root generalized: network and lane-policy hooks added, names derived from `name`. |
 | Bus check | `templates/checks/bus-dm-check.py` | (none; written for this blueprint) | Drives two `grayboard mcp` processes over stdio. |

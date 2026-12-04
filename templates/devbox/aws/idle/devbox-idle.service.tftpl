@@ -1,0 +1,17 @@
+# Rendered by the devbox Terraform module and installed by the ${unit} SSM association.
+# Edit it in the module, not on the box.
+[Unit]
+Description=Publish the devbox Idle metric that the idle-stop alarm reads
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/${unit}
+EnvironmentFile=/etc/${unit}.env
+StateDirectory=${unit}
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

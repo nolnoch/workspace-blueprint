@@ -12,6 +12,8 @@
 !/knowledge/
 !/.lane.conf.example
 !/HANDOFF.md.template
+# The host's Terraform root (BLUEPRINT phase H), if kept here. Its lock file is committed; state and plans never are.
+!/infra/
 # The PM's project settings and digest procedure; the rest of .claude/ is per-machine session state.
 !/.claude/
 /.claude/*
@@ -24,3 +26,7 @@
 /knowledge/.recall/
 __pycache__/
 node_modules/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
