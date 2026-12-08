@@ -9,6 +9,7 @@
 !/hooks/
 !/checks/
 !/claude-home/
+!/dotfiles/
 !/knowledge/
 !/.lane.conf.example
 !/HANDOFF.md.template

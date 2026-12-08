@@ -46,6 +46,7 @@ $WS/                         workspace repo (allowlist .gitignore)
   hooks/                     guard.sh + guard-rules.tsv, inject-handoff.sh, intent-stall-guard.sh
   checks/bus-dm-check.py     bus round-trip check
   claude-home/               settings.json, CLAUDE.md, mods/, skills/ (symlinked into ~/.claude)
+  dotfiles/                  tmux.conf, tmux/grid.sh, systemd/ pane memory cap (symlinked into ~)
   .claude/settings.json      PM-only: SessionStart loads ACTIVE-pm.md
   .claude/pm-digest.md       PM digest procedure
   .lane.conf                 per machine (gitignored); see .lane.conf.example
@@ -65,6 +66,7 @@ $WS/                         workspace repo (allowlist .gitignore)
 | Handoff | `templates/HANDOFF.md.template`, `hooks/inject-handoff.sh`, `claude-home/skills/handoff/` | The hook prints CURRENT (everything above the marker line, capped) on SessionStart `clear|compact`. The skill tells the agent when and how to rewrite it. |
 | Stall guard | `templates/hooks/intent-stall-guard.sh` | Stop hook: blocks a turn whose last text announces work without a tool call. |
 | Mods | `templates/claude-home/mods/context-watch`, `fresh-start` | context-watch adds a `[context-watch]` reminder to tool results past a token threshold. fresh-start exposes `fresh_start`, which runs `/clear` and submits a resume prompt, refusing a handoff older than 20 minutes. Loaded via `CLAUDE_CODE_PLUGIN_DIRS`. |
+| tmux | `templates/dotfiles/` | `tmux.conf`: the terminal settings Claude Code needs (true color, Shift+Enter, notifications, fast Esc), mouse, 50K lines of history, pane titles. Prefix Ctrl+Space. Prefix then: `\|` split and re-form the grid; `-` stack a pane below and pin the layout; `=` re-grid and drop the pin; `g` grid menu (2, 3, 4 or 6 panes); `G` new window with 6 panes; `c` new window in the same directory; `r` reload. Alt+arrow moves between panes with no prefix. `tmux/grid.sh` lays panes out by count (up to 3 side by side, 4 as 2x2, 5 as 3 over 2, 6 as 3x2) and runs from hooks whenever a pane opens or closes, unless the window is pinned; it never closes a pane. `systemd/tmux-spawn-.scope.d/50-memory.conf` (Linux) caps each pane at 40% of RAM, so a runaway job dies in its own pane and leaves the claude session running. |
 | Host (optional) | `templates/devbox/aws/` | Terraform module for one EC2 host per human: Session Manager only, no ingress; instance role assumes a lane role whose policy the org supplies (`lane_policy_json`, `lane_managed_policy_arns`); `network` attaches to an existing subnet or creates a one-AZ VPC (`egress` `public_ip` or `nat`); idle stop via a published metric and a CloudWatch stop action; DLM snapshots. Outputs `aws_config`, `ssh_config`, `operator_policy_json`, `lane_role_arn`, `security_group_id`. Phase H. |
 | PM settings | `templates/.claude/settings.json`, `.claude/pm-digest.md` | Only the session at `$WS` loads these. Digests run on scheduled jobs inside the PM session. |
 
@@ -110,7 +112,7 @@ One EC2 instance per human, reached only through AWS Systems Manager Session Man
 
 ### Phase 1: workspace repo
 - **Pre:** phase 0.
-- **Steps:** `git init $WS`; copy `templates/gitignore` to `$WS/.gitignore`, `templates/HANDOFF.md.template` to `$WS/HANDOFF.md.template`, and `templates/CLAUDE.md`, `templates/bin/` (without `bin/tests/`), `templates/hooks/`, `templates/checks/`, `templates/claude-home/`, `templates/.claude/`, `templates/.lane.conf.example` to the same paths under `$WS`. Fill the placeholders in these files now, except `__GRAYBOARD_BIN__` (phase 3). Clone each product repo into `$WS/<name>` (they stay gitignored).
+- **Steps:** `git init $WS`; copy `templates/gitignore` to `$WS/.gitignore`, `templates/HANDOFF.md.template` to `$WS/HANDOFF.md.template`, and `templates/CLAUDE.md`, `templates/bin/` (without `bin/tests/`), `templates/hooks/`, `templates/checks/`, `templates/claude-home/`, `templates/dotfiles/`, `templates/.claude/`, `templates/.lane.conf.example` to the same paths under `$WS`. Fill the placeholders in these files now, except `__GRAYBOARD_BIN__` (phase 3). Clone each product repo into `$WS/<name>` (they stay gitignored).
 - **Check:** `git -C $WS status --porcelain` lists only allowlisted paths (HANDOFF.md.template among them); `git -C $WS check-ignore -q <product-repo>` succeeds for each product repo.
 
 ### Phase 2: knowledge bundle
@@ -127,6 +129,11 @@ One EC2 instance per human, reached only through AWS Systems Manager Session Man
 - **Pre:** phases 2 and 3.
 - **Steps:** symlink `~/.claude/CLAUDE.md` → `$WS/claude-home/CLAUDE.md` and `~/.claude/skills/handoff` → `$WS/claude-home/skills/handoff`. For `~/.claude/settings.json`: if none exists, symlink it → `$WS/claude-home/settings.json`; if one exists, read it, back it up, MERGE its keys (permissions, env, hooks, plugins) into `$WS/claude-home/settings.json` with the human's agreement, then symlink. Never replace a file you haven't read. Edit the targets in place from then on (never `mv`, `cp` or `sed -i` onto a symlink: that silently forks the live copy). **Second plan account:** repeat these symlinks under that account's `CLAUDE_CONFIG_DIR` and run `CLAUDE_CONFIG_DIR=<dir> claude mcp add --scope user grayboard -- <binary> mcp` there; MCP registrations are per config dir.
 - **Check:** `readlink ~/.claude/settings.json` prints the repo path; `python3 -c 'import json,sys; json.load(open(sys.argv[1]))' ~/.claude/settings.json` exits 0; `claude plugin test $WS/claude-home/mods/context-watch` and `…/fresh-start` pass; `claude mcp list` shows grayboard.
+
+### Phase 4b: tmux
+- **Pre:** phase 1. Before phase 6, so lane panes open with it.
+- **Steps:** `mkdir -p ~/.tmux`, then symlink `~/.tmux.conf` → `$WS/dotfiles/tmux.conf` and `~/.tmux/grid.sh` → `$WS/dotfiles/tmux/grid.sh`. If a `~/.tmux.conf` (or `~/.config/tmux/tmux.conf`) exists, read it, back it up and merge its settings into `$WS/dotfiles/tmux.conf` with the human's agreement first. Tell the human that the prefix becomes Ctrl+Space (Ctrl+b is Claude Code's background key) and show them the bindings in section 2. On Linux with a tmux built with systemd support, also symlink `~/.config/systemd/user/tmux-spawn-.scope.d/50-memory.conf` → `$WS/dotfiles/systemd/tmux-spawn-.scope.d/50-memory.conf` (create the directory) and run `systemctl --user daemon-reload`; only panes opened afterwards get the cap. Load the config in a running server with `tmux source-file ~/.tmux.conf`.
+- **Check:** `tmux -L setup-check -f ~/.tmux.conf new-session -d -x 240 -y 60 && tmux -L setup-check show -gv prefix && tmux -L setup-check kill-server` prints `C-Space` and no config error. In the human's own tmux, Prefix `G` opens a window of 6 panes, 3 wide by 2 tall. If the memory cap is installed, in a new pane `systemctl --user show "$(basename "$(cut -d: -f3 /proc/self/cgroup)")" -p MemoryMax -p OOMPolicy` prints a byte count near 40% of RAM and `OOMPolicy=continue`; `MemoryMax=infinity` means this tmux doesn't make per-pane scopes, so the cap does nothing.
 
 ### Phase 5: guards and hooks
 - **Pre:** phase 4.
@@ -147,6 +154,8 @@ Already running a workspace from an earlier blueprint? Pick up the lane watch an
 4. Add the three directives with your own bundle's CLI, never by copying the template files (your ids differ): run `$WS/bin/knowledge add directive …` once each with the title, description, rule, why, apply-when, trigger, scope and tags from `templates/knowledge/directives/D-0018-*`, `D-0019-*` and `D-0020-*`, with `--source terminal:<today>`. Then add the CLAUDE.md line from `templates/CLAUDE.md` (the `[D-0018]` line, with your new id and filled names), and run `index`, `lint` and `knowledge commit`.
 5. Restart the PM (or `/clear` it) so it loads the new rules and settings, and have it arm the watchers.
 6. Run the phase 6 watcher check. Lanes launched by the earlier `bin/lane` are already tagged `@lane` and `@lane_ws`, so running lanes are seen without a relaunch.
+
+**tmux config (added 2026-12-08).** Copy `templates/dotfiles/` to `$WS/dotfiles/`, add `!/dotfiles/` to `$WS/.gitignore` after `!/claude-home/`, then follow phase 4b. Running lanes keep working; each window re-grids the next time a pane opens or closes in it.
 
 ### Phase 7: operate
 - Measure a baseline before tuning anything: first-turn context tokens, re-reads after resume, repeated corrections per 100 human messages. Plan usage per account comes from `/usage` (the digest reads it).
