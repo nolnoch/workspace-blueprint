@@ -11,8 +11,8 @@ Each pattern in BLUEPRINT.md, and the file in the reference workspace repo (path
 | PM SessionStart rules load | `templates/.claude/settings.json` | `.claude/settings.json` | `knowledge check --hook session-start` with a loud failure fallback. |
 | PM digest | `templates/.claude/pm-digest.md` | `.claude/pm-digest.md` | Usage pacing, tracker query, guard-bounce count, single DM, security events as their own DM. |
 | Lane script | `templates/bin/lane` | `dotfiles/bin/lane` | Worktree under `.lanes/`, anchor fast-forward, per-machine file links, tmux pane tags, `--account`, handoff-age check on `down`, `prune`. |
-| Lane watcher (idle and prompt detection) | (not templated) | `dotfiles/bin/lane-watch` | Polls panes for dialogs and idle lanes, plus plan-usage summary. Template it if the PM needs it. |
-| PM dialog answering | (not templated) | `claude-home/bin/pm-answer` | Checks the dialog text against what's expected, refuses "don't ask again", logs pane text. |
+| Lane watch (dialogs, idle, exited lanes) | `templates/bin/dialogwatch`, `templates/bin/idlewatch` | `claude-home/bin/dialogwatch`, `claude-home/bin/idlewatch`, `dotfiles/bin/lane-watch` | The templates are the first two made workspace-relative; `lane-watch` (long turns, context size, unsent input, per-account plan usage through a multi-account helper) is not templated, and its exited-lane check became idlewatch's `GONE`. |
+| PM dialog answering | `templates/bin/pm-answer` | `claude-home/bin/pm-answer` | Checks the dialog text against what's expected, refuses "don't ask again", logs pane text. The template adds the same-workspace check and builds its decline prefix from `.lane.conf`. |
 | Multiple plan accounts | `lane up --config-dir` | `claude-home/bin/claude-acct` | `CLAUDE_CONFIG_DIR` per account; usage read per account. |
 | User settings and hooks wiring | `templates/claude-home/settings.json` | `claude-home/settings.json` | Hook events and matchers, plugin dirs, survey off. |
 | User CLAUDE.md (human prefs) | `templates/claude-home/CLAUDE.md` | `claude-home/CLAUDE.md` | Candor, verify-don't-assume, command-output hygiene, model and advisor budget. |

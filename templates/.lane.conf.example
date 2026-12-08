@@ -9,3 +9,7 @@ ALIAS_fe=frontend
 # Default base ref per alias (else origin/HEAD, origin/main, main):
 BASE_be=origin/main
 BASE_fe=origin/main
+
+# Read by bin/pm-answer (the PM's dialog answers):
+HUMAN_NAME=__HUMAN__       # named in the PM's decline feedback: "PM (<PM_HANDLE>), not <HUMAN_NAME>, declined this:"
+# PM_ANSWER_LOG=/path/pm-answer.log   # default $WORKSPACE_ROOT/.claude/pm-answer.log

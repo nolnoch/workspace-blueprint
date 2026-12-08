@@ -1,0 +1,194 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""idlewatch: print one line per lane that sits idle at its prompt, or whose Claude Code has exited, for the PM.
+
+    idlewatch [--idle MIN] [--bg-idle MIN] [--again MIN] [--poll SEC] [--grayboard BIN] [--once]
+
+The PM runs it under its Monitor tool (bin/dialogwatch beside it); each stdout line is an event:
+  IDLE <lane> <pane> ...   the lane has sat at its prompt >= --idle minutes (>= --bg-idle if it holds a
+                           background shell, agent or monitor), and its last words don't name a bus claim held
+                           by another session. Each idle episode prints at its threshold and once more
+                           --again minutes later. Read the pane, then DM the lane its next work, or route
+                           its question to the human.
+  GONE <lane> <pane> ...   a lane pane that ran claude no longer does (exited or crashed), or the pane is gone.
+Onset is the turn's "✻ … done H:MM" line; a pane without one (a very short turn, or a lane waiting on a question
+menu) counts as idle from when its screen stopped changing, and the line says to read the pane. Busy panes and
+permission dialogs (bin/dialogwatch reports those) print nothing.
+--once classifies every lane pane now, prints one line each (busy, dialog, idle, nodone) and exits: use it to
+check the screen parser against live panes after a Claude Code upgrade.
+
+Lanes are the panes `bin/lane up` tagged @lane_ws=<this workspace>, plus any pane whose directory is under
+<workspace>/.lanes/; the caller's own pane is skipped. The workspace is $WORKSPACE_ROOT, else this script's
+parent directory, as for bin/lane. Screen patterns were checked against Claude Code 2.1.339.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+DONE = re.compile(r"^✻ .* for .*· done (\d{1,2}):(\d{2}) (AM|PM)")
+BG = re.compile(r"\b\d+ (shells?|agents?|tasks?|monitors?)\b|still running")
+# The permission dialog's footer; its two hints swapped order in an earlier release, so either order counts.
+DIALOG = re.compile(r"^ *(Esc to cancel · Tab to amend|Tab to amend · Esc to cancel)", re.M)
+BUSY = "esc to interrupt"
+
+
+def workspace():
+    root = os.environ.get("WORKSPACE_ROOT")
+    return pathlib.Path(root).resolve() if root else pathlib.Path(__file__).resolve().parent.parent
+
+
+def tmux(*args):
+    # LC_ALL: tmux prints a tab in -F output as '_' outside a UTF-8 locale, and capture-pane mangles box drawing.
+    r = subprocess.run(["tmux", *args], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C.UTF-8"})
+    return r.stdout if r.returncode == 0 else ""
+
+
+def lane_panes(ws, exclude):
+    """{pane: (lane, command)} for this workspace's lane panes, split on '|' as bin/lane does."""
+    out = tmux("list-panes", "-a", "-F", "#{pane_id}|#{@lane}|#{@lane_ws}|#{pane_current_command}|#{pane_current_path}")
+    lanes_dir = f"{ws}/.lanes/"
+    found = {}
+    for line in out.splitlines():
+        pane, lane, lane_ws, cmd, path = line.split("|", 4)
+        if pane != exclude and (lane_ws == str(ws) or (path + "/").startswith(lanes_dir)):
+            found[pane] = (lane or pathlib.Path(path).name, cmd)
+    return found
+
+
+def claims(grayboard):
+    """Active claims held by other sessions as {key: holder}; empty (with a stderr note) if the CLI fails."""
+    try:
+        r = subprocess.run([grayboard, "claims", "--json"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"idlewatch: grayboard claims failed: {e}", file=sys.stderr)
+        return {}
+    if r.returncode not in (0, 2):  # 2 means "some claims matched", not an error
+        print(f"idlewatch: grayboard claims failed: {r.stderr.strip()}", file=sys.stderr)
+        return {}
+    return {c["key"]: c["holder"] for c in json.loads(r.stdout or "[]")}
+
+
+def classify(text, now):
+    """Return (state, onset, last_words, bg). state: busy | dialog | idle | nodone."""
+    lines = [l.rstrip() for l in text.splitlines() if l.strip()]
+    footer = "\n".join(lines[-8:])
+    if DIALOG.search(footer):
+        return "dialog", None, "", False
+    if BUSY in footer:
+        return "busy", None, "", False
+    done_i = next((i for i in range(len(lines) - 1, -1, -1) if DONE.match(lines[i].strip())), None)
+    if done_i is None:
+        return "nodone", None, "", bool(BG.search(footer))
+    h, mnt, ampm = DONE.match(lines[done_i].strip()).groups()
+    h = int(h) % 12 + (12 if ampm == "PM" else 0)
+    onset = now.replace(hour=h, minute=int(mnt), second=0, microsecond=0)
+    if onset > now:
+        onset -= dt.timedelta(days=1)
+    bg = bool(BG.search(footer) or BG.search(lines[done_i]))
+    # Last words: the reply paragraph(s) above the "done" line, back to the last tool or assistant bullet.
+    words = []
+    for l in reversed(lines[:done_i]):
+        s = l.strip()
+        if s.startswith(("⏺", "●")):
+            words.append(s.lstrip("⏺● "))
+            break
+        if s.startswith(("⎿", "❯", "─")):
+            break
+        words.append(s)
+    return "idle", onset, " ".join(reversed(words)), bg
+
+
+def waits_on_claim(lane, words, held):
+    """The first claim another session holds that the lane's last words name.
+
+    A key "kind:id" counts when the words name "kind id" (also "kind:id", "kinds id"), or the id alone unless the
+    id is a bare number: "spec:7" matches "spec 7" but not "7 items". A key without a kind must appear whole.
+    """
+    for key, holder in held.items():
+        if holder == lane or holder.endswith("-" + lane):  # bin/lane's handle is NAME or <repo-short>-NAME
+            continue
+        kind, _, ident = key.rpartition(":")
+        pats = [re.escape(key)]
+        if kind and ident:
+            pats.append(rf"{re.escape(kind)}s?[\s:#-]*{re.escape(ident)}")
+            if not ident.isdigit():
+                pats.append(re.escape(ident))
+        if any(re.search(rf"(?<![\w-]){p}(?![\w-])", words, re.I) for p in pats):
+            return f"{key} held by {holder}"
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Print a line per idle or exited lane in this workspace.")
+    ap.add_argument("--idle", type=float, default=10, help="minutes idle before the first line (default 10)")
+    ap.add_argument("--bg-idle", type=float, default=45, help="the same for a lane holding background work (default 45)")
+    ap.add_argument("--again", type=float, default=60, help="minutes after the first line for the second (default 60)")
+    ap.add_argument("--poll", type=float, default=60, help="seconds between checks (default 60)")
+    ap.add_argument("--grayboard", default="grayboard", help="the grayboard binary, for claims (default: on PATH)")
+    ap.add_argument("--once", action="store_true", help="classify every lane pane now, print each, exit")
+    a = ap.parse_args()
+    ws = workspace()
+    me = os.environ.get("TMUX_PANE", "")
+    fired = {}  # (pane, onset) -> lines printed for that idle episode
+    still = {}  # pane -> (screen text, first time seen) for panes with no done line
+    running = {}  # pane -> lane, for panes that ran claude at the last check
+    while True:
+        now = dt.datetime.now()
+        held = None
+        panes = lane_panes(ws, me)
+        for pane, lane in list(running.items()):
+            cmd = panes.get(pane, (lane, None))[1]
+            if cmd != "claude":
+                del running[pane]
+                print(f"GONE {lane} {pane} " + (f"now runs {cmd}" if cmd else "pane closed")
+                      + ": claude exited; read the pane (or its handoff) and relaunch with bin/lane up if work remains",
+                      flush=True)
+        for pane, (lane, cmd) in sorted(panes.items()):
+            if cmd != "claude":
+                if a.once:
+                    print(f"noclaude {lane} {pane} runs {cmd}", flush=True)
+                continue
+            running[pane] = lane
+            text = tmux("capture-pane", "-p", "-J", "-t", pane)
+            state, onset, words, bg = classify(text, now)
+            if state == "nodone":
+                if still.get(pane, (None,))[0] != text:
+                    still[pane] = (text, now)
+                onset = still[pane][1].replace(second=0, microsecond=0)
+                words = "(no done line: a very short turn or a question menu; read the pane)"
+            else:
+                still.pop(pane, None)
+            if a.once:
+                extra = f" since {onset:%H:%M} bg={bg}" if onset else ""
+                print(f"{state} {lane} {pane}{extra} | …{words[-160:]}", flush=True)
+                continue
+            if state not in ("idle", "nodone"):
+                continue
+            mins = (now - onset).total_seconds() / 60
+            n = fired.get((pane, onset), 0)
+            first = a.bg_idle if bg else a.idle
+            if n >= 2 or mins < (first if n == 0 else first + a.again):
+                continue
+            held = claims(a.grayboard) if held is None else held
+            fired[(pane, onset)] = n + 1
+            if waits_on_claim(lane, words, held):
+                continue
+            work = "holds background work" if bg else "no background work"
+            print(f"IDLE {lane} {pane} {mins:.0f}m since {onset:%H:%M}, {work}, names no claim held by another"
+                  f" session | last: …{words[-240:]}", flush=True)
+        if a.once:
+            return
+        fired = {k: v for k, v in fired.items() if (now - k[1]).days < 1}
+        time.sleep(a.poll)
+
+
+if __name__ == "__main__":
+    main()

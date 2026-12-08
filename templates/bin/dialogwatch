@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# dialogwatch: print one line per new permission dialog in this workspace's lane panes, for the PM.
+#
+#   dialogwatch [--poll SEC] [--once]
+#
+# The PM runs it under its Monitor tool (bin/idlewatch beside it); each stdout line is an event:
+#   DIALOG <lane> <pane>   a lane is waiting on a permission dialog: read it, then answer with bin/pm-answer
+#                          or route it to the human (knowledge: the PM's dialog-answering directive)
+#   DIALOG-PM <pane>       a dialog in the PM's own pane (usually a subagent's command): only the human can answer it
+# A dialog prints once; it prints again only after its text changes (a new dialog in the same pane).
+# --once prints every dialog showing now and exits (for checks). Without it the loop runs until killed: the
+# Monitor tool's cap ends it, and the PM re-arms it.
+#
+# Lanes are the panes `bin/lane up` tagged @lane_ws=<this workspace>, plus any pane whose directory is under
+# <workspace>/.lanes/ (a lane relaunched by hand). The workspace is $WORKSPACE_ROOT, else this script's parent
+# directory, as for bin/lane. A tmux server can host several workspaces; panes of the others are ignored.
+# Screen patterns were checked against Claude Code 2.1.339; the footer's two hints swapped order in an earlier
+# release, so either order counts.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+WS=${WORKSPACE_ROOT:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}
+poll=20 once=0
+while (( $# )); do
+  case $1 in
+    --poll) poll=${2:?--poll needs seconds}; shift 2 ;;
+    --once) once=1; shift ;;
+    *) echo "usage: dialogwatch [--poll SEC] [--once]" >&2; exit 2 ;;
+  esac
+done
+me=${TMUX_PANE:-}
+
+# "<pane> <lane>" for each lane pane of this workspace, then "<pane> PM" for the caller's own pane.
+# Fields are split on '|', not a tab: outside a UTF-8 locale tmux prints a tab in -F output as '_'.
+targets() {
+  tmux list-panes -a -F '#{pane_id}|#{@lane}|#{@lane_ws}|#{pane_current_path}' 2>/dev/null \
+    | awk -F'|' -v ws="$WS" -v me="$me" '
+        { path = $0; sub(/^([^|]*\|){3}/, "", path) }
+        $1 == me { next }
+        $3 == ws || index(path "/", ws "/.lanes/") == 1 { print $1, ($2 != "" ? $2 : "?") }'
+  [[ -n $me ]] && echo "$me PM"
+  return 0
+}
+
+declare -A seen
+while true; do
+  while read -r p lane; do
+    # Drop trailing blank padding first: a short dialog in a tall pane leaves its footer far above the bottom.
+    t=$(tmux capture-pane -p -t "$p" 2>/dev/null | awk 'NF {for (; blank > 0; blank--) print ""; print; next} {blank++}' | tail -n 40)
+    # A live dialog's footer starts its own line among the last few non-blank lines (below it sits only the pane's
+    # bottom rule); text the lane printed earlier that quotes the footer is further up.
+    if grep -v '^[[:space:]]*$' <<<"$t" | tail -n 6 | grep -qE '^ *(Esc to cancel · Tab to amend|Tab to amend · Esc to cancel)'; then
+      # Hash only the dialog (below the last unlabelled rule): text above it animates and would re-fire every poll.
+      h=$(awk '/^─{20,}$/ {buf=""; next} {buf = buf $0 "\n"} END {printf "%s", buf}' <<<"$t" | md5sum | cut -c1-8)
+      if [[ ${seen[$p]:-} != "$h" ]]; then
+        seen[$p]=$h
+        if [[ $lane == PM ]]; then echo "DIALOG-PM $p"; else echo "DIALOG $lane $p"; fi
+      fi
+    else
+      seen[$p]=""
+    fi
+  done < <(targets)
+  (( once )) && exit 0
+  sleep "$poll"
+done

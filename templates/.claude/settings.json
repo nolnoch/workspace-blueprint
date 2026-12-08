@@ -1,7 +1,13 @@
 {
   "autoMemoryEnabled": false,
   "permissions": {
-    "allow": []
+    "allow": [
+      "Bash(__WORKSPACE_ROOT__/bin/pm-answer *)",
+      "Bash(__WORKSPACE_ROOT__/bin/dialogwatch *)",
+      "Bash(__WORKSPACE_ROOT__/bin/dialogwatch)",
+      "Bash(__WORKSPACE_ROOT__/bin/idlewatch *)",
+      "Bash(__WORKSPACE_ROOT__/bin/idlewatch)"
+    ]
   },
   "hooks": {
     "SessionStart": [

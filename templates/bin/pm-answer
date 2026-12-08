@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# pm-answer: the PM answers a lane's permission dialog with a plain Yes or No, checked and logged.
+#
+#   pm-answer PANE CHOICE EXPECT REASON
+#
+#   PANE    the lane's tmux pane id (%N), from a bin/dialogwatch line
+#   CHOICE  the option digit to send
+#   EXPECT  text the dialog must contain: the command, or a distinctive part of it. It is compared with all
+#           whitespace and box borders removed, so the terminal's line wraps don't matter.
+#   REASON  why, one line: the go's message id, or "non-sensitive: <what>". For a "No" it is the reason and the
+#           corrected form: the lane receives it as the decline's feedback.
+#
+# Run it bare, by its absolute path (the PM's allow rule matches that), and only after reading the whole dialog;
+# which dialogs the PM may answer is a knowledge directive, not this script's call.
+#
+# Safety properties:
+# - It answers only an option that reads exactly "Yes" or "No". Any other option is a standing rule or a mode
+#   switch ("always allow access", "don't ask again", "switch to auto mode"): that is the human's call.
+# - It refuses the caller's own pane, and any pane that isn't a lane of this workspace (@lane_ws, or a directory
+#   under <workspace>/.lanes/).
+# - It re-checks the screen before each key. A "No" goes through the dialog's "Tab to amend" field with feedback
+#   that names the PM: a bare No tells the lane to stop and wait for the user, which it can't tell from the
+#   human's own No, and it parks until the human speaks. Tab on a Yes option opens a field that Enter approves,
+#   so every step checks where the cursor is before the next key.
+# - If a check fails after a key went out, it clears the field and sends Esc. Esc cancels the dialog, which
+#   works as a bare No and never approves; the PM then tells the lane on the bus that the decline was the PM's.
+# - It appends the dialog text and the answer to the log before it sends a key, and the outcome after.
+#
+# Configuration: $WORKSPACE_ROOT (default: this script's parent directory, as for bin/lane), and from
+# $WORKSPACE_ROOT/.lane.conf: PM_HANDLE (default pm), HUMAN_NAME (default "the human"),
+# PM_ANSWER_LOG (default $WORKSPACE_ROOT/.claude/pm-answer.log).
+# Screen patterns were checked against Claude Code 2.1.339.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+WS=${WORKSPACE_ROOT:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}
+PM_HANDLE=pm
+HUMAN_NAME="the human"
+PM_ANSWER_LOG=
+[[ -f $WS/.lane.conf ]] && source "$WS/.lane.conf"
+log=${PM_ANSWER_LOG:-$WS/.claude/pm-answer.log}
+
+outcome=""
+die() { outcome="failed: $*"; echo "pm-answer: $*" >&2; exit 1; }
+(( $# == 4 )) || die "usage: pm-answer PANE CHOICE EXPECT REASON"
+pane=$1 choice=$2 expect=$3 reason=$4
+
+[[ $pane =~ ^%[0-9]+$ ]] || die "PANE must be a tmux pane id like %2"
+[[ $choice =~ ^[1-9]$ ]] || die "CHOICE must be one digit"
+[[ $pane != "${TMUX_PANE:-}" ]] || die "refusing to answer a dialog in the PM's own pane"
+[[ -n ${expect//[[:space:]]/} ]] || die "EXPECT is empty"
+[[ $reason != *[[:cntrl:]]* ]] || die "REASON must be one line with no control characters (Tab, Esc, ^C act as keys)"
+lane_ws=$(tmux display-message -p -t "$pane" '#{@lane_ws}' 2>/dev/null) || die "no tmux pane $pane"
+lane_dir=$(tmux display-message -p -t "$pane" '#{pane_current_path}')
+[[ $lane_ws == "$WS" || $lane_dir/ == "$WS/.lanes/"* ]] || die "$pane is not a lane of $WS (@lane_ws='$lane_ws', dir $lane_dir)"
+
+# The decline feedback, and the opening words the check looks for in the No field: one string, so they can't drift.
+prefix="PM ($PM_HANDLE), not $HUMAN_NAME, declined this:"
+feedback="$prefix $reason. This is not a stop: apply the correction and carry on with your queued work. If you're unsure, ask $PM_HANDLE on the bus."
+
+# The dialog is everything below the last full-width rule on screen. A rule with nothing below it is the pane's
+# footer (a named session labels it, e.g. "── api ─"), so the dialog is then the text above that rule.
+dialog() {
+  tmux capture-pane -p -t "$pane" | awk '/^─{20,}/ {prev=buf; buf=""; next} {buf = buf $0 "\n"} END {printf "%s", (buf ~ /[^[:space:]]/ ? buf : prev)}'
+}
+norm() { sed 's/[│╌]//g' | tr -d '[:space:]'; }
+# Option lines sit below "Do you want to proceed?"; numbered lines in the command text above it don't count.
+options() { sed -n '/Do you want to proceed?/,$p' | grep -E '^ *(❯ *)?[1-9]\. ' || true; }
+label() { sed 's/^ *❯\? *[1-9]\. *//; s/ *$//'; }
+# True while the same dialog (prompt + EXPECT) is on screen.
+same_dialog() { local t; t=$(dialog); grep -q 'Do you want to proceed?' <<<"$t" && [[ $(norm <<<"$t") == *"$(norm <<<"$expect")"* ]]; }
+# The highlighted option line, normalised.
+cursor() { dialog | options | grep -E '^ *❯' | sed 's/❯//' | norm; }
+
+text=$(dialog)
+grep -q 'Do you want to proceed?' <<<"$text" || die "no permission dialog showing in $pane"
+[[ $(norm <<<"$text") == *"$(norm <<<"$expect")"* ]] || die "the dialog in $pane doesn't contain EXPECT; dialog was:"$'\n'"$text"
+option=$(options <<<"$text" | grep -E "^ *(❯ *)?$choice\. " || true)
+[[ -n $option && $option != *$'\n'* ]] || die "the dialog in $pane has no single option $choice"
+answer=$(label <<<"$option")
+[[ $answer == Yes || $answer == No ]] || die "option $choice is '$answer', not a plain Yes or No; a standing rule or mode switch is $HUMAN_NAME's call"
+
+mkdir -p "$(dirname "$log")"
+{
+  printf '=== %s pane=%s lane=%s choice=%s option=%s\nreason: %s\nexpect: %s\n' \
+    "$(date -u +%FT%TZ)" "$pane" "$lane_dir" "$choice" "$answer" "$reason" "$expect"
+  printf '%s\n' "$text"
+} >>"$log"
+trap 'printf "result: %s\n" "${outcome:-failed}" >>"$log"' EXIT
+
+# A different dialog may have replaced this one since the capture; send only if the screen is unchanged.
+[[ $(dialog) == "$text" ]] || die "the dialog in $pane changed while checking; re-run"
+if [[ $answer == No ]]; then
+  grep -q 'Tab to amend' <<<"$text" || die "the dialog in $pane offers no 'Tab to amend' (a field may already be open); a bare No would park the lane"
+  [[ $(cursor) == 1.Yes ]] || die "the cursor in $pane isn't on option 1 ('Yes'); check the pane"
+  # Keys have gone out from here on: a failed check clears the field and cancels the dialog, never approves.
+  abort() { tmux send-keys -t "$pane" C-u; sleep 0.2; tmux send-keys -t "$pane" Escape; die "$* — sent Esc, so $pane got a bare No; tell the lane on the bus that the PM declined it and why"; }
+  for (( i = 1; i < choice; i++ )); do tmux send-keys -t "$pane" Down; done
+  sleep 0.3
+  same_dialog && [[ $(cursor) == "${choice}.No" ]] || abort "the cursor didn't land on option $choice 'No'"
+  tmux send-keys -t "$pane" Tab
+  sleep 0.3
+  same_dialog && [[ $(cursor) == "$(norm <<<"$choice. No, and tell Claude what to do differently")" ]] || abort "Tab didn't open an empty No field"
+  tmux send-keys -t "$pane" -l "$feedback"
+  sleep 0.3
+  # The field cuts long text with "…", so check only the prefix's opening words.
+  same_dialog && [[ $(cursor) == "$(norm <<<"$choice. No, ${prefix:0:20}")"* ]] || abort "the feedback didn't land in the No field"
+  tmux send-keys -t "$pane" C-m
+else
+  tmux send-keys -t "$pane" "$choice"
+fi
+
+for _ in {1..20}; do
+  same_dialog || { outcome="answered $answer"; echo "answered $pane with $choice ($answer); logged to $log"; exit 0; }
+  sleep 0.25
+done
+die "sent $choice to $pane, but the dialog is still showing after 5 s; check the pane"

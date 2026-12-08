@@ -29,3 +29,4 @@ Each line ends in its directive id; `knowledge/directives/<id>-*.md` holds the f
 - Reach __HUMAN__ through the PM (`__PM_HANDLE__`): send the question, what you ruled out, your recommendation and what it unblocks, then keep working. [D-0015]
 - The bus is for technical coordination and PM routing; don't summarize bus traffic for __HUMAN__; only the PM reports. [D-0016]
 - After a /clear run `dm_inbox`; claim shareable work before starting it and respect others' claims. [D-0017]
+- A declined dialog whose feedback starts "PM (__PM_HANDLE__), not __HUMAN__, declined this:" is the PM's, not __HUMAN__'s: apply the correction and carry on; a bare decline or "Interrupted" goes to the PM as a question before you stop. [D-0018]
